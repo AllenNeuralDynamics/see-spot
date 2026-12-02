@@ -284,18 +284,17 @@ _points_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _points_lock = Lock()
 
 
-def load_points(root: str) -> Dict[str, Any]:
-    """The evidence-block points of an output folder, as columns.
+def _points_entry(root: str) -> Dict[str, Any]:
+    """Cache entry ``{"data", "body"}`` of an output folder's points.
 
-    Cached in memory per file version (size + modification tag), so a
-    re-export is picked up and a reload is instant.
+    Keyed by file version (size + modification tag), so a re-export is
+    picked up. ``body`` is the JSON bytes, built on first use.
 
     Args:
         root: Output folder (see :func:`resolve_root`).
 
     Returns:
-        ``channels``, ``n`` and ``columns`` (``block, z, y, x, bright,
-        v_<ch>``).
+        The cache entry.
     """
     man = _read_json(root, "viewer/manifest.json")
     fs, bare = _fs(root)
@@ -312,16 +311,51 @@ def load_points(root: str) -> Dict[str, Any]:
         frame = pl.read_parquet(fh)
     table = {k: frame[k].to_numpy() for k in frame.columns}
     names = list(man["channels"])
-    res = {
-        "channels": names,
-        "n": int(table["block"].size),
-        "columns": _columns(table, names),
+    entry = {
+        "data": {
+            "channels": names,
+            "n": int(table["block"].size),
+            "columns": _columns(table, names),
+        },
+        "body": None,
     }
     with _points_lock:
-        _points_cache[key] = res
+        _points_cache[key] = entry
         while len(_points_cache) > _POINTS_LIMIT:
             _points_cache.popitem(last=False)
-    return res
+    return entry
+
+
+def load_points(root: str) -> Dict[str, Any]:
+    """The evidence-block points of an output folder, as columns.
+
+    Args:
+        root: Output folder (see :func:`resolve_root`).
+
+    Returns:
+        ``channels``, ``n`` and ``columns`` (``block, z, y, x, bright,
+        v_<ch>``).
+    """
+    return _points_entry(root)["data"]
+
+
+def points_body(root: str) -> bytes:
+    """The points as JSON bytes, serialised once per file version.
+
+    Encoding ~2 million numbers takes seconds; the cached bytes make a
+    reload instant.
+
+    Args:
+        root: Output folder.
+
+    Returns:
+        UTF-8 JSON of :func:`load_points`.
+    """
+    entry = _points_entry(root)
+    if entry["body"] is None:
+        body = json.dumps(entry["data"], separators=(",", ":"))
+        entry["body"] = body.encode()
+    return entry["body"]
 
 
 def _block_meta(
@@ -467,9 +501,10 @@ async def points(path: str = Query(...)):
     """
     try:
         root = await run_in_threadpool(resolve_root, path)
-        return await run_in_threadpool(load_points, root)
+        body = await run_in_threadpool(points_body, root)
     except (ValueError, FileNotFoundError, PermissionError) as err:
         return _error(err)
+    return Response(content=body, media_type="application/json")
 
 
 @router.get("/file")

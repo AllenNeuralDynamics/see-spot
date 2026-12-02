@@ -187,6 +187,8 @@ document.addEventListener('DOMContentLoaded', function () {
     // them. Exposed read-only so the end-to-end tests can check that a
     // point's colour really does track its position in the volume.
     window.seeSpotBleedthroughState = state;
+    // The pipeline view samples the picked regions with this block size.
+    window.seeSpotBleedthroughBlockSize = () => blockSize();
 
     /* ---------------- helpers ---------------- */
 

@@ -1301,7 +1301,8 @@ async def bleedthrough_page(request: Request):
         context={
             "version": __version__,
             "asset_stamp": static_stamp(
-                "js/bleedthrough.js", "js/colors.js", "css/styles.css"
+                "js/bleedthrough.js", "js/pipeline_view.js", "js/colors.js",
+                "css/styles.css",
             ),
         },
     )

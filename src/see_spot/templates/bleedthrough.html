@@ -411,6 +411,28 @@
 
     <div id="bt-layout">
         <div id="bt-sidebar">
+            <!-- P Pipeline result: a spim-blind-unmixing output folder -->
+            <div class="bt-section" id="bt-pipe-panel">
+                <h3><span class="bt-step">P</span> Pipeline result</h3>
+                <span class="bt-label">Output folder (local or s3://)</span>
+                <input id="bt-pipe-path" class="bt-input" style="margin-bottom:8px;"
+                       placeholder="…/&lt;dataset&gt;/image_blind_spectral_unmixing">
+                <button id="bt-pipe-load" class="bt-btn">Load result</button>
+                <div id="bt-pipe-status" class="bt-note" style="margin-top:6px;word-break:break-all;"></div>
+                <div id="bt-pipe-controls" style="display:none;margin-top:8px;">
+                    <span class="bt-label">Method</span>
+                    <select id="bt-pipe-method" class="bt-select" style="margin-bottom:8px;"></select>
+                    <span class="bt-label">Points</span>
+                    <div class="bt-toggle-group" style="margin-bottom:6px;">
+                        <button class="bt-toggle active" data-src="evidence">Evidence blocks</button>
+                        <button class="bt-toggle" data-src="regions">Inspect regions</button>
+                    </div>
+                    <button id="bt-pipe-sample" class="bt-btn" style="display:none;margin-bottom:6px;">
+                        Sample picked regions (0)</button>
+                    <div id="bt-pipe-src-note" class="bt-note"></div>
+                </div>
+            </div>
+
             <!-- 1 Configure -->
             <div class="bt-section">
                 <h3><span class="bt-step">1</span> Configure</h3>
@@ -554,6 +576,44 @@
             </div>
 
             <div id="bt-results">
+                <!-- Pipeline result (pipeline_view.js) -->
+                <div id="bt-pipe" style="display:none;margin-bottom:28px;">
+                    <div id="bt-pipe-header" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;"></div>
+                    <div id="bt-pipe-matrix" style="width:100%;height:380px;"></div>
+                    <div id="bt-pipe-bar" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 4px 0;">
+                        <div class="bt-toggle-group" id="bt-pipe-view" style="width:170px;">
+                            <button class="bt-toggle active" data-view="before">Before</button>
+                            <button class="bt-toggle" data-view="after">After</button>
+                        </div>
+                        <label style="font-size:12px;"><input type="checkbox" id="bt-pipe-zero"> flagged pairs = 0</label>
+                        <label style="font-size:12px;"><input type="checkbox" id="bt-pipe-spot" checked> spot-matrix rays</label>
+                        <span class="bt-label" style="margin:0;">Colour</span>
+                        <select id="bt-pipe-colour" class="bt-select" style="width:auto;">
+                            <option value="owner" selected>Nearer dye ray (QC rule)</option>
+                            <option value="band">Depth band</option>
+                            <option value="block">Block</option>
+                        </select>
+                        <span class="bt-label" style="margin:0;">Points / panel</span>
+                        <select id="bt-pipe-cap" class="bt-select" style="width:auto;">
+                            <option value="1000">1 000</option>
+                            <option value="3000" selected>3 000</option>
+                            <option value="10000">10 000</option>
+                            <option value="20000">20 000 (QC)</option>
+                        </select>
+                        <select id="bt-pipe-tile" class="bt-select" style="width:auto;"></select>
+                        <span id="bt-pipe-bands" style="font-size:12px;"></span>
+                        <button id="bt-pipe-zoom" class="bt-btn" style="width:auto;padding:5px 12px;font-size:11px;">Reset zoom</button>
+                    </div>
+                    <div id="bt-pipe-key" style="font-size:11px;color:#777;margin:2px 0 6px 2px;"></div>
+                    <div id="bt-pipe-voxel" style="display:none;border:1px solid #ddd;border-radius:4px;padding:10px 12px;margin-bottom:10px;font-size:12px;"></div>
+                    <div id="bt-pipe-grid" style="width:100%;height:760px;"></div>
+                    <div id="bt-pipe-figs" style="display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;">
+                        <figure style="margin:0;flex:1;min-width:300px;"><img id="bt-pipe-cov" style="max-width:100%;">
+                            <figcaption class="bt-note">tile map, strata and block depths</figcaption></figure>
+                        <figure style="margin:0;flex:1;min-width:300px;"><img id="bt-pipe-sum" style="max-width:100%;">
+                            <figcaption class="bt-note">alpha with 95 % CI per pair</figcaption></figure>
+                    </div>
+                </div>
                 <div id="bt-placeholder">
                     <h2>Bleedthrough Analysis</h2>
                     <p>Pick an S3 path &rarr; click the viewer to place one or more blocks &rarr; Run Diagnostics.</p>
@@ -631,5 +691,6 @@
 
     <script src="/static/js/colors.js?v={{ asset_stamp }}"></script>
     <script src="/static/js/bleedthrough.js?v={{ asset_stamp }}"></script>
+    <script src="/static/js/pipeline_view.js?v={{ asset_stamp }}"></script>
 </body>
 </html>
