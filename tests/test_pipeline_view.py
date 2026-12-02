@@ -124,6 +124,47 @@ class TestOutputFolder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "several"):
             pv.resolve_root(self.root)
 
+    def test_find_outputs_and_datasets_endpoint(self):
+        """Several datasets under one root are listed, sorted."""
+        two = write_output(self.root, dataset="a_first")
+        self.assertEqual(pv.find_outputs(self.root), [two, self.out])
+        self.assertEqual(pv.find_outputs(self.out), [self.out])
+        self.assertEqual(pv.find_outputs(os.path.join(self.root, "zz")), [])
+        client = TestClient(app)
+        api = "/api/bleedthrough/pipeline/datasets"
+        r = client.get(api, params={"path": self.root}).json()
+        self.assertEqual(
+            [o["dataset"] for o in r["outputs"]], ["a_first", "ds"]
+        )
+        bad = client.get(api, params={"path": os.path.join(self.root, "zz")})
+        self.assertEqual(bad.status_code, 422)
+        self.assertEqual(
+            client.get(api, params={"path": " "}).status_code, 422
+        )
+
+    def test_s3_access_mode(self):
+        """Env var decides; otherwise credentials present -> signed."""
+        pv._s3_anon.cache_clear()
+        self.addCleanup(pv._s3_anon.cache_clear)
+        for val, anon in (("1", True), ("0", False), ("no", False)):
+            with mock.patch.dict(os.environ, {"SEESPOT_S3_ANON": val}):
+                pv._s3_anon.cache_clear()
+                self.assertIs(pv._s3_anon(), anon)
+        env = {k: v for k, v in os.environ.items() if k != "SEESPOT_S3_ANON"}
+        for creds, anon in ((None, True), (object(), False)):
+            session = mock.Mock()
+            session.get_credentials.return_value = creds
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("boto3.Session", return_value=session),
+            ):
+                pv._s3_anon.cache_clear()
+                self.assertIs(pv._s3_anon(), anon)
+        with mock.patch.dict(os.environ, {"SEESPOT_S3_ANON": "1"}):
+            pv._s3_anon.cache_clear()
+            fs, bare = pv._fs("s3://some-bucket/prefix/")
+            self.assertEqual(bare, "some-bucket/prefix")
+
     def test_load_result(self):
         """Manifest, methods, comparison, qc and existing files."""
         res = pv.load_result(self.root)

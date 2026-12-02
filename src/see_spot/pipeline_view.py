@@ -17,8 +17,10 @@ block, the voxels bright in any channel are kept, then a seeded uniform
 sample of at most ``cap``.
 """
 
+import functools
 import json
 import logging
+import os
 import posixpath
 import re
 import uuid
@@ -52,17 +54,39 @@ _FILE_RE = re.compile(r"^[A-Za-z0-9_.\-/]+\.(png|json)$")
 _POINTS_LIMIT = 4
 
 
+@functools.lru_cache(maxsize=1)
+def _s3_anon() -> bool:
+    """Whether S3 is read anonymously.
+
+    ``SEESPOT_S3_ANON`` (1/0) decides when set. Otherwise AWS credentials
+    are used when the default chain finds some (private buckets work,
+    public ones too), and anonymous access when it finds none.
+
+    Returns:
+        True for anonymous access.
+    """
+    env = os.environ.get("SEESPOT_S3_ANON")
+    if env is not None:
+        return env.strip().lower() not in ("0", "false", "no", "")
+    try:
+        import boto3
+
+        return boto3.Session().get_credentials() is None
+    except Exception:  # pragma: no cover - boto3 is a dependency
+        return True
+
+
 def _fs(path: str) -> Tuple[Any, str]:
     """File system and bare path for a local path or URI.
 
     Args:
-        path: ``s3://bucket/prefix`` (read anonymously), ``file://`` or
-            a local path.
+        path: ``s3://bucket/prefix`` (see :func:`_s3_anon`), ``file://``
+            or a local path.
 
     Returns:
         ``(filesystem, path)`` as returned by fsspec.
     """
-    opts = {"anon": True} if path.startswith("s3://") else {}
+    opts = {"anon": _s3_anon()} if path.startswith("s3://") else {}
     return fsspec.core.url_to_fs(path.rstrip("/"), **opts)
 
 
@@ -92,28 +116,28 @@ def _has_viewer(path: str) -> bool:
     return fs.exists(_join(bare, "viewer", "manifest.json"))
 
 
-def resolve_root(path: str) -> str:
-    """Find the ``image_blind_spectral_unmixing`` folder under a path.
+def find_outputs(path: str) -> List[str]:
+    """Output folders with a viewer export under a path.
 
-    Accepts the folder itself, a dataset folder holding it, or an output
-    root holding dataset folders.
+    Accepts an output folder, a dataset folder holding one, or a root
+    holding several dataset folders (e.g. ``<root>/s3/…`` and
+    ``<root>/h804363/…``).
 
     Args:
         path: Local path or ``s3://`` URI typed by the user.
 
     Returns:
-        The URI or path of the output folder (with ``viewer/``).
+        URIs or paths of the output folders, sorted.
 
     Raises:
-        ValueError: If no output folder with a viewer export is found,
-            or several are and the path is ambiguous.
+        ValueError: If the path is empty.
     """
     path = path.strip().rstrip("/")
     if not path:
         raise ValueError("a path is required")
     for cand in (path, _join(path, ROOT_NAME)):
         if _has_viewer(cand):
-            return cand
+            return [cand]
     fs, bare = _fs(path)
     found = []
     if fs.isdir(bare):
@@ -122,6 +146,22 @@ def resolve_root(path: str) -> str:
             cand = _join(path, name, ROOT_NAME)
             if _has_viewer(cand):
                 found.append(cand)
+    return sorted(found)
+
+
+def resolve_root(path: str) -> str:
+    """The one output folder under a path (see :func:`find_outputs`).
+
+    Args:
+        path: Local path or ``s3://`` URI.
+
+    Returns:
+        The URI or path of the output folder (with ``viewer/``).
+
+    Raises:
+        ValueError: If none is found, or several are (pick one).
+    """
+    found = find_outputs(path)
     if len(found) == 1:
         return found[0]
     if found:
@@ -129,8 +169,8 @@ def resolve_root(path: str) -> str:
             "several datasets under this path; pick one: " + ", ".join(found)
         )
     raise ValueError(
-        f"no {ROOT_NAME}/viewer/manifest.json under {path}; run the "
-        "package's viewer-export step first"
+        f"no {ROOT_NAME}/viewer/manifest.json under {path.strip()}; run "
+        "the package's viewer-export step first"
     )
 
 
@@ -487,6 +527,33 @@ async def pipeline(path: str = Query(...)):
         return await run_in_threadpool(load_result, path)
     except (ValueError, FileNotFoundError, PermissionError) as err:
         return _error(err)
+
+
+@router.get("/datasets")
+async def datasets(path: str = Query(...)):
+    """Output folders under a path, for the dataset dropdown.
+
+    Args:
+        path: Output folder, dataset folder or a root of several.
+
+    Returns:
+        ``{"outputs": [{"dataset", "root"}]}``, or a 422 error when none.
+    """
+    try:
+        found = await run_in_threadpool(find_outputs, path)
+    except (ValueError, FileNotFoundError, PermissionError) as err:
+        return _error(err)
+    if not found:
+        return _error(
+            ValueError(
+                f"no {ROOT_NAME}/viewer/manifest.json under {path.strip()}"
+            )
+        )
+    return {
+        "outputs": [
+            {"dataset": r.rstrip("/").split("/")[-2], "root": r} for r in found
+        ]
+    }
 
 
 @router.get("/points")

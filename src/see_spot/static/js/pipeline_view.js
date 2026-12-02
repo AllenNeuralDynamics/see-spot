@@ -302,12 +302,36 @@
         /* ---------- load ---------- */
 
         function load() {
+            // A path may hold several datasets (<root>/<dataset>/...):
+            // list them, fill the dropdown, open the first.
             const path = el('bt-pipe-path').value.trim();
             if (!path) { toast('Type an output folder', 'error'); return; }
             const btn = el('bt-pipe-load');
             btn.disabled = true;
+            el('bt-pipe-status').textContent = 'looking for results…';
+            getJSON(API + '/datasets?path=' + q(path))
+                .then((d) => {
+                    const sel = el('bt-pipe-dataset');
+                    sel.innerHTML = d.outputs.map((o) => '<option value="' +
+                        o.root + '">' + o.dataset + '</option>').join('');
+                    el('bt-pipe-dataset-wrap').style.display =
+                        d.outputs.length > 1 ? 'block' : 'none';
+                    return loadRoot(d.outputs[0].root);
+                })
+                .catch((e) => {
+                    el('bt-pipe-status').textContent = '';
+                    toast('Load failed: ' + e.message, 'error');
+                })
+                .finally(() => { btn.disabled = false; });
+        }
+
+        function loadRoot(root) {
+            const btn = el('bt-pipe-load');
+            btn.disabled = true;
             el('bt-pipe-status').textContent = 'loading result…';
-            getJSON(API + '?path=' + q(path))
+            if (grid) { grid.clear(); }
+            el('bt-pipe-voxel').style.display = 'none';
+            return getJSON(API + '?path=' + q(root))
                 .then((res) => {
                     P.path = res.root;
                     P.result = res;
@@ -825,6 +849,9 @@
         /* ---------- wiring ---------- */
 
         el('bt-pipe-load').addEventListener('click', load);
+        el('bt-pipe-dataset').addEventListener('change', function () {
+            loadRoot(this.value);
+        });
         el('bt-pipe-path').addEventListener('keydown', (e) => {
             if (e.key === 'Enter') { load(); }
         });
