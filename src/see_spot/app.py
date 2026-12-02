@@ -100,6 +100,11 @@ from see_spot.bleedthrough_api import router as bleedthrough_router  # noqa: E40
 
 app.include_router(bleedthrough_router)
 
+# spim-blind-unmixing outputs on the same page ("Pipeline result" mode)
+from see_spot.pipeline_view import router as pipeline_router  # noqa: E402
+
+app.include_router(pipeline_router)
+
 # Configuration for the spots data
 S3_BUCKET = os.getenv('SEESPOT_BUCKET') or config.get('aws', {}).get('bucket', 'aind-open-data')
 DATA_PREFIX = None  # No dataset loaded by default - user must select one

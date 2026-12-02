@@ -1,0 +1,320 @@
+"""Tests for the spim-blind-unmixing viewer endpoints (no network).
+
+A small output folder is written to a temporary directory with the
+layout the package's ``viewer-export`` step produces; fused-volume reads
+are replaced by in-memory blocks.
+"""
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+import polars as pl
+from fastapi.testclient import TestClient
+
+from see_spot import pipeline_view as pv
+from see_spot.app import app
+
+CH = ["488", "561", "594"]
+PNG = b"\x89PNG\r\n\x1a\nfake"
+
+
+def write_output(root, dataset="ds", methods=("lean",), schema=None):
+    """Write a minimal package output folder; return its path."""
+    out = os.path.join(root, dataset, pv.ROOT_NAME)
+    os.makedirs(os.path.join(out, "viewer"))
+    os.makedirs(os.path.join(out, "selection"))
+    frame = pl.DataFrame(
+        {
+            "block": np.array([0, 0, 1], np.int32),
+            "z": np.array([10, 11, 300], np.int32),
+            "y": np.array([5, 6, 7], np.int32),
+            "x": np.array([1, 2, 3], np.int32),
+            "v_488": np.array([1.234, -2.0, 3.0], np.float32),
+            "v_561": np.array([0.5, 0.25, 9.0], np.float32),
+            "v_594": np.array([0.0, 1.0, 2.0], np.float32),
+            "bright": np.array([1, 2, 5], np.uint8),
+        }
+    )
+    frame.write_parquet(os.path.join(out, "viewer", "points.parquet"))
+    man = {
+        "schema": schema or "spim-blind-unmixing-viewer/1.0",
+        "channels": CH,
+        "points": "points.parquet",
+        "blocks": [{"block_id": 0, "tile": "t0"}, {"block_id": 1}],
+        "files": {
+            "coverage": "selection/coverage.png",
+            "alpha_summary": "alpha_summary.png",
+        },
+    }
+    with open(os.path.join(out, "viewer", "manifest.json"), "w") as fh:
+        json.dump(man, fh)
+    with open(os.path.join(out, "selection", "coverage.png"), "wb") as fh:
+        fh.write(PNG)
+    for m in methods:
+        os.makedirs(os.path.join(out, m, "qc"))
+        rec = {"schema": "spim-blind-unmixing/1.0", "alpha": {"561->488": 0}}
+        with open(os.path.join(out, m, "unmixing.json"), "w") as fh:
+            json.dump(rec, fh)
+    with open(os.path.join(out, "comparison.json"), "w") as fh:
+        json.dump({"dataset": dataset}, fh)
+    return out
+
+
+class TestRule(unittest.TestCase):
+    """The point rule matches the package's rule."""
+
+    def test_sample_block_rule(self):
+        """Bitmask = p95 per channel, values = raw - median, cap, seed."""
+        rng = np.random.default_rng(1)
+        arr = rng.gamma(2.0, 50.0, (3, 16, 16, 16)).astype(np.float32)
+        block = {c: arr[k] for k, c in enumerate(CH)}
+        s = pv.sample_block(block, CH, cap=10**6)
+        flat = arr.reshape(3, -1)
+        thr = np.percentile(flat, 95, axis=1)
+        want = np.flatnonzero((flat > thr[:, None]).any(0))
+        np.testing.assert_array_equal(s["idx"], want)
+        for c in range(3):
+            bit = (s["bright"] >> c) & 1
+            exp = (flat[c, want] > thr[c]).astype(np.uint8)
+            np.testing.assert_array_equal(bit, exp)
+            np.testing.assert_allclose(
+                s["v"][c], flat[c, want] - np.median(flat[c]), atol=1e-4
+            )
+        small = pv.sample_block(block, CH, cap=50, seed=3)
+        self.assertEqual(small["idx"].size, 50)
+        self.assertTrue(set(small["idx"]) <= set(want))
+        again = pv.sample_block(block, CH, cap=50, seed=3)
+        np.testing.assert_array_equal(small["idx"], again["idx"])
+        with self.assertRaises(ValueError):
+            pv.sample_block(
+                {str(i): arr[0] for i in range(9)}, [str(i) for i in range(9)]
+            )
+
+
+class TestOutputFolder(unittest.TestCase):
+    """Finding and reading an output folder."""
+
+    def setUp(self):
+        """Temporary output root with one dataset."""
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.out = write_output(self.root)
+        pv._points_cache.clear()
+
+    def tearDown(self):
+        """Remove the temporary folder."""
+        self.tmp.cleanup()
+
+    def test_resolve_root_forms(self):
+        """Folder, dataset folder and output root all resolve."""
+        ds = os.path.join(self.root, "ds")
+        for p in (self.out, ds, self.root, self.root + "/"):
+            self.assertEqual(pv.resolve_root(p), self.out)
+        with self.assertRaisesRegex(ValueError, "required"):
+            pv.resolve_root("  ")
+        with self.assertRaisesRegex(ValueError, "viewer-export"):
+            pv.resolve_root(os.path.join(self.root, "nothing"))
+        write_output(self.root, dataset="ds2")
+        with self.assertRaisesRegex(ValueError, "several"):
+            pv.resolve_root(self.root)
+
+    def test_load_result(self):
+        """Manifest, methods, comparison, qc and existing files."""
+        res = pv.load_result(self.root)
+        self.assertEqual(res["root"], self.out)
+        self.assertEqual(list(res["methods"]), ["lean"])
+        self.assertEqual(res["comparison"], {"dataset": "ds"})
+        self.assertEqual(res["qc"], {"lean": None})
+        self.assertEqual(res["files"], {"coverage": "selection/coverage.png"})
+
+    def test_bad_schemas(self):
+        """A foreign manifest or no valid result is an error."""
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        write_output(other.name, schema="something/2")
+        with self.assertRaisesRegex(ValueError, "viewer schema"):
+            pv.load_result(other.name)
+        with open(os.path.join(self.out, "lean", "unmixing.json"), "w") as fh:
+            json.dump({"schema": "old/0"}, fh)
+        with self.assertRaisesRegex(ValueError, "unmixing.json"):
+            pv.load_result(self.out)
+
+    def test_points_and_cache(self):
+        """Columns, rounding, and the cache follows the file version."""
+        p = pv.load_points(self.out)
+        self.assertEqual(p["n"], 3)
+        self.assertEqual(p["channels"], CH)
+        self.assertEqual(p["columns"]["v_488"], [1.23, -2.0, 3.0])
+        self.assertEqual(p["columns"]["z"], [10, 11, 300])
+        self.assertIs(pv.load_points(self.out), p)
+        time.sleep(0.01)
+        path = os.path.join(self.out, "viewer", "points.parquet")
+        pl.read_parquet(path).head(2).write_parquet(path)
+        self.assertEqual(pv.load_points(self.out)["n"], 2)
+        for k in range(pv._POINTS_LIMIT + 1):
+            pv.load_points(write_output(self.root, dataset=f"more{k}"))
+        self.assertEqual(len(pv._points_cache), pv._POINTS_LIMIT)
+
+
+class TestEndpoints(unittest.TestCase):
+    """HTTP layer."""
+
+    def setUp(self):
+        """Client and output folder."""
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = write_output(self.tmp.name)
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        """Remove the temporary folder."""
+        self.tmp.cleanup()
+
+    def test_get_result_points_and_files(self):
+        """GET endpoints answer, and errors come back as 4xx JSON."""
+        api = "/api/bleedthrough/pipeline"
+        r = self.client.get(api, params={"path": self.tmp.name})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["root"], self.out)
+        r = self.client.get(api + "/points", params={"path": self.out})
+        self.assertEqual(r.json()["n"], 3)
+        r = self.client.get(
+            api + "/file",
+            params={"path": self.out, "rel": "selection/coverage.png"},
+        )
+        self.assertEqual((r.status_code, r.content), (200, PNG))
+        r = self.client.get(
+            api + "/file", params={"path": self.out, "rel": "comparison.json"}
+        )
+        self.assertEqual(r.headers["content-type"], "application/json")
+        for bad in ("../x.png", "a/../b.png", "x.txt", "/etc/passwd"):
+            r = self.client.get(
+                api + "/file", params={"path": self.out, "rel": bad}
+            )
+            self.assertEqual(r.status_code, 400, bad)
+        r = self.client.get(
+            api + "/file", params={"path": self.out, "rel": "no.png"}
+        )
+        self.assertEqual(r.status_code, 404)
+        missing = os.path.join(self.tmp.name, "zz")
+        self.assertEqual(
+            self.client.get(api, params={"path": missing}).status_code, 422
+        )
+        r = self.client.get(api + "/points", params={"path": missing})
+        self.assertEqual(r.status_code, 422)
+
+    def _fake_volume(self, names):
+        """Patch the fused-volume reader with in-memory blocks."""
+        rng = np.random.default_rng(0)
+        info = SimpleNamespace(levels=[0, 1])
+        chans = [
+            SimpleNamespace(name=c, zarr_path=f"s3://b/ch_{c}.zarr", info=info)
+            for c in names
+        ]
+
+        def extract(wanted, regions, size, level, on_progress):
+            """Two regions of random blocks; origins in level 0."""
+            on_progress(1, 1)
+            blocks = [
+                {
+                    c.name: rng.gamma(2, 50, size).astype(np.uint16)
+                    for c in wanted
+                }
+                for _ in regions
+            ]
+            return blocks, [(0, 0, 0), (100, 200, 300)][: len(regions)]
+
+        return [
+            mock.patch.object(
+                pv.zarr_reader, "detect_channels", return_value=chans
+            ),
+            mock.patch.object(
+                pv.zarr_reader,
+                "level_scale_factors",
+                return_value=(1.0, 2.0, 2.0),
+            ),
+            mock.patch.object(
+                pv.zarr_reader, "extract_region_blocks", side_effect=extract
+            ),
+        ]
+
+    def test_sample_regions(self):
+        """Picked regions: same rule, level-0 coordinates, metadata."""
+        patches = self._fake_volume(CH + ["638"])
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        seen = []
+        res = pv.sample_regions(
+            "s3://b/fused",
+            CH,
+            [[1, 2, 3], [4, 5, 6]],
+            [8, 8, 8],
+            level=1,
+            cap=20,
+            progress=lambda *a: seen.append(a),
+        )
+        self.assertEqual(seen, [("reading blocks", 1, 1)])
+        self.assertEqual(res["n"], 40)
+        self.assertEqual(res["level"], 1)
+        cols = res["columns"]
+        second = [i for i, b in enumerate(cols["block"]) if b == 1]
+        self.assertTrue(all(cols["z"][i] >= 100 for i in second))
+        self.assertTrue(all(cols["y"][i] % 2 == 0 for i in second))
+        self.assertEqual(res["blocks"][1]["origin_l0"], [100, 200, 300])
+        self.assertEqual(sorted(res["blocks"][0]["zarr"]), sorted(CH))
+        with self.assertRaisesRegex(ValueError, "not in this volume"):
+            pv.sample_regions(
+                "s3://b/fused", ["999", "488"], [[0, 0, 0]], [8, 8, 8]
+            )
+
+    def test_sample_endpoint_job(self):
+        """POST /sample runs as a job polled through /run-status."""
+        patches = self._fake_volume(CH)
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        api = "/api/bleedthrough"
+        bad = self.client.post(api + "/pipeline/sample", json={})
+        self.assertEqual(bad.status_code, 400)
+        r = self.client.post(
+            api + "/pipeline/sample",
+            json={
+                "base_path": "s3://b/fused",
+                "channels": CH,
+                "regions": [[1, 2, 3]],
+                "block_size": 8,
+                "cap": 10,
+            },
+        )
+        job = r.json()["job_id"]
+        for _ in range(200):
+            st = self.client.get(api + "/run-status", params={"job_id": job})
+            if st.json().get("state") == "done":
+                break
+            time.sleep(0.02)
+        self.assertEqual(st.json()["result"]["n"], 10)
+        r = self.client.post(
+            api + "/pipeline/sample",
+            json={
+                "base_path": "s3://b/fused",
+                "channels": ["1", "2"],
+                "regions": [[1, 2, 3]],
+            },
+        )
+        job = r.json()["job_id"]
+        for _ in range(200):
+            st = self.client.get(api + "/run-status", params={"job_id": job})
+            if st.status_code != 200 or st.json().get("state") != "running":
+                break
+            time.sleep(0.02)
+        self.assertEqual(st.status_code, 422)
+
+
+if __name__ == "__main__":
+    unittest.main()
