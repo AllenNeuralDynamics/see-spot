@@ -616,7 +616,8 @@
                         </span>
                     </div>
                     <div id="bt-pipe-bar" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 4px 0;">
-                        <div class="bt-toggle-group" id="bt-pipe-view" style="width:170px;">
+                        <!-- Before/After: kept, hidden (user, 2026-12-03); the grid shows Before. -->
+                        <div class="bt-toggle-group" id="bt-pipe-view" style="width:170px;display:none;">
                             <button class="bt-toggle active" data-view="before">Before</button>
                             <button class="bt-toggle" data-view="after">After</button>
                         </div>
@@ -635,7 +636,7 @@
                         <span class="bt-label" style="margin:0;">Colour</span>
                         <select id="bt-pipe-colour" class="bt-select" style="width:auto;">
                             <option value="owner" selected>Dye ray</option>
-                            <option value="band">Depth band</option>
+                            <!-- Depth band colour: kept in the code, hidden (user, 2026-12-03). -->
                             <option value="block">Block</option>
                             <option value="source">Source</option>
                         </select>
