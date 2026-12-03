@@ -308,7 +308,7 @@
             ci: true,
             pct: 0,            // percentile threshold, tenths (0-1000)
             mode: 'block',     // 'block' (one, real intensity) | 'pooled'
-            block: null,       // block id shown in 'block' mode
+            block: null,       // tile shown in 'block' mode (unitOf key)
             cap: 3000,
             posScale: null,    // {axis, lo, hi, um} of the shown points
             tile: '',
@@ -428,8 +428,9 @@
         function visibleMask(D) {
             const vis = new Uint8Array(D.n);
             if (P.mode === 'block') {
+                const ids = new Set(tileIds(D).blocks.get(P.block) || []);
                 for (let r = 0; r < D.n; r++) {
-                    vis[r] = D.block[r] === P.block ? 1 : 0;
+                    vis[r] = ids.has(D.block[r]) ? 1 : 0;
                 }
                 return vis;
             }
@@ -630,39 +631,93 @@
         }
 
         /**
-         * Blocks that hold points, and the default one: the strongest
-         * signal (largest sum over channels of p99.9 / std).
+         * The unit shown in 'one tile' mode for a block: its tile name
+         * (picked regions without a tile stay one unit each).
          * @param {object} D Data set.
-         * @returns {object} {ids, best}.
+         * @param {number} id Block id.
+         * @returns {string} Unit key.
          */
-        function blockIds(D) {
-            const seen = new Set(D.block);
-            const ids = Array.from(D.blocks.keys())
-                .filter((id) => seen.has(id)).sort((a, b) => a - b);
-            let best = ids[0];
-            let top = -Infinity;
-            ids.forEach((id) => {
-                const b = D.blocks.get(id);
-                const score = D.names.reduce((acc, c) => {
-                    const hi = ((b.lims || {})[c] || [0, 0])[1];
-                    const sd = (b.std || {})[c] || 1;
-                    return acc + hi / sd;
-                }, 0);
-                if (score > top) { top = score; best = id; }
-            });
-            return { ids: ids, best: best };
+        function unitOf(D, id) {
+            const b = D.blocks.get(id) || {};
+            return b.tile ? String(b.tile) : 'block:' + id;
         }
 
-        /** Fill the block selector; keep the shown block if it still exists. */
+        /**
+         * Label of a unit: the tile name ("Tile_X_0002_Y_0006").
+         * @param {object} D Data set.
+         * @param {string} key unitOf key.
+         * @returns {string} Label.
+         */
+        function unitLabel(D, key) {
+            return key.startsWith('block:')
+                ? blockLabel(D, parseInt(key.slice(6), 10))
+                : key.replace(/_Z_\d+$/, '');
+        }
+
+        /**
+         * Tiles that hold points (in block order), and the default one:
+         * the strongest signal (largest mean over its blocks of the sum
+         * over channels of p99.9 / std).
+         * @param {object} D Data set.
+         * @returns {object} {ids: unit keys, best, blocks: key -> ids}.
+         */
+        function tileIds(D) {
+            const seen = new Set(D.block);
+            const blocks = new Map();
+            Array.from(D.blocks.keys()).filter((id) => seen.has(id))
+                .sort((a, b) => a - b).forEach((id) => {
+                    const key = unitOf(D, id);
+                    if (!blocks.has(key)) { blocks.set(key, []); }
+                    blocks.get(key).push(id);
+                });
+            let best = null;
+            let top = -Infinity;
+            blocks.forEach((ids, key) => {
+                const score = ids.reduce((acc, id) => {
+                    const b = D.blocks.get(id);
+                    return acc + D.names.reduce((s, c) => {
+                        const hi = ((b.lims || {})[c] || [0, 0])[1];
+                        const sd = (b.std || {})[c] || 1;
+                        return s + hi / sd;
+                    }, 0);
+                }, 0) / ids.length;
+                if (score > top) { top = score; best = key; }
+            });
+            return { ids: Array.from(blocks.keys()), best: best,
+                blocks: blocks };
+        }
+
+        /**
+         * Real intensity of one tile: each point gets its own block's
+         * raw median back; the lines start at the tile background (the
+         * mean of its blocks' medians).
+         * @param {object} D Data set.
+         * @returns {object} {byBlock: id -> [median per channel], o}.
+         */
+        function tileBackground(D) {
+            const ids = tileIds(D).blocks.get(P.block) || [];
+            const byBlock = new Map();
+            ids.forEach((id) => {
+                const med = (D.blocks.get(id) || {}).median || {};
+                byBlock.set(id, D.names.map((c) =>
+                    (isFinite(med[c]) ? med[c] : 0)));
+            });
+            const o = D.names.map((_, c) => (ids.length
+                ? ids.reduce((acc, id) => acc + byBlock.get(id)[c], 0) /
+                  ids.length : 0));
+            return { byBlock: byBlock, o: o, n: ids.length };
+        }
+
+        /** Fill the tile selector; keep the shown tile if it still exists. */
         function fillBlocks() {
             const D = current();
             const sel = el('bt-pipe-block');
             if (!D) { sel.innerHTML = ''; return; }
-            const { ids, best } = blockIds(D);
+            const { ids, best } = tileIds(D);
             if (!ids.includes(P.block)) { P.block = best; }
-            sel.innerHTML = ids.map((id) => '<option value="' + id + '"' +
-                (id === P.block ? ' selected' : '') + '>' +
-                blockLabel(D, id) + '</option>').join('');
+            sel.innerHTML = ids.map((key) => '<option value="' + key + '"' +
+                (key === P.block ? ' selected' : '') + '>' +
+                unitLabel(D, key) + '</option>').join('');
         }
 
         /** Show the controls of the current mode. */
@@ -681,10 +736,10 @@
         function stepBlock(step) {
             const D = current();
             if (!D) { return; }
-            const { ids } = blockIds(D);
+            const { ids } = tileIds(D);
             const k = ids.indexOf(P.block);
             P.block = ids[(k + step + ids.length) % ids.length];
-            el('bt-pipe-block').value = String(P.block);
+            el('bt-pipe-block').value = P.block;
             renderGrid();
         }
 
@@ -763,14 +818,16 @@
 
         /**
          * Axis range per channel: p0.1-p99.9 of the shown values, always
-         * holding the ray start (the origin, or the block background).
+         * holding the ray start (the origin, or the tile background).
          * @param {object} D Data set.
          * @param {Float32Array[]} vals Values per channel (background removed).
          * @param {Uint8Array} vis Visible rows.
-         * @param {number[]} off Offset per channel added for display.
+         * @param {number[]} off Ray start per channel.
+         * @param {function(number): number[]} shiftOf Row -> offset per
+         *     channel added for display (the block median, or zeros).
          * @returns {object[]} {low, high} per channel.
          */
-        function axisRanges(D, vals, vis, off) {
+        function axisRanges(D, vals, vis, off, shiftOf) {
             return D.names.map((_, c) => {
                 const xs = [];
                 const bit = 1 << c;
@@ -778,7 +835,7 @@
                     if (!vis[r]) { continue; }
                     const ok = D.hasRank ? D.rank[c][r] >= P.pct
                         : (D.bright[r] & bit);
-                    if (ok) { xs.push(vals[c][r] + off[c]); }
+                    if (ok) { xs.push(vals[c][r] + shiftOf(r)[c]); }
                 }
                 if (!xs.length) { return { low: off[c] - 1, high: off[c] + 1 }; }
                 xs.sort((a, b) => a - b);
@@ -1012,11 +1069,14 @@
             const n = names.length;
             const vals = shownValues(D);
             const vis = visibleMask(D);
-            const blk = P.mode === 'block' ? D.blocks.get(P.block) || {} : {};
-            // Real intensity in block mode: add the block's raw median back.
-            const off = names.map((c) => (P.mode === 'block' &&
-                isFinite((blk.median || {})[c]) ? blk.median[c] : 0));
-            const ranges = axisRanges(D, vals, vis, off);
+            // Real intensity of one tile: each point gets its block's raw
+            // median back; the lines start at the tile background.
+            const tb = P.mode === 'block' ? tileBackground(D) : null;
+            const off = tb ? tb.o : names.map(() => 0);
+            const zero = names.map(() => 0);
+            const shiftOf = (row) => (tb
+                ? tb.byBlock.get(D.block[row]) || zero : zero);
+            const ranges = axisRanges(D, vals, vis, off, shiftOf);
             P.posScale = POSITION[P.colour]
                 ? positionScale(D, vis, P.colour) : null;
             const alpha = viewAlpha(r, P.zeroFlagged);
@@ -1067,8 +1127,9 @@
                     colourGroups(D, rows, i, j, vals, a).forEach((g) => {
                         const flat = new Float32Array(g.rows.length * 2);
                         g.rows.forEach((row, m) => {
-                            flat[2 * m] = vals[j][row] + off[j];
-                            flat[2 * m + 1] = vals[i][row] + off[i];
+                            const sh = shiftOf(row);
+                            flat[2 * m] = vals[j][row] + sh[j];
+                            flat[2 * m + 1] = vals[i][row] + sh[i];
                         });
                         P.seriesRows[series.length] = {
                             rows: g.rows, pair: [names[j], names[i]] };
@@ -1140,7 +1201,8 @@
                 regions: 'picked regions', both: 'evidence + regions' };
             texts.push({ left: '0.5%', top: '97.5%', size: 10,
                 text: (P.after ? 'AFTER exact linear inverse · ' : '') +
-                    (P.mode === 'block' ? blockLabel(D, P.block) +
+                    (P.mode === 'block' ? unitLabel(D, P.block) + ' · ' +
+                        tb.n + ' block' + (tb.n === 1 ? '' : 's') +
                         ' · real intensity · ' : 'all blocks · intensity ' +
                         'minus each block background · ') + (D.hasRank
                     ? 'voxels with rank ≥ p' + (P.pct / 10).toFixed(1) +
@@ -1210,7 +1272,8 @@
                 if (P.mode === 'block') {
                     parts.push(item('<circle cx="13" cy="6" r="4" ' +
                         'fill="#fff" stroke="#000" stroke-width="1.5"/>',
-                        'background of the block: the lines start here'));
+                        'background of the tile (mean of its blocks): ' +
+                        'the lines start here'));
                 }
                 if (P.ci) {
                     parts.push(item('<polygon points="1,11 25,0 25,7" ' +
@@ -1444,7 +1507,7 @@
                 renderGrid();
             }));
         el('bt-pipe-block').addEventListener('change', function () {
-            P.block = parseInt(this.value, 10);
+            P.block = this.value;
             renderGrid();
         });
         el('bt-pipe-prev').addEventListener('click', () => stepBlock(-1));
