@@ -50,16 +50,6 @@ document.addEventListener('DOMContentLoaded', function () {
     const DEFAULT_SLAB_DEPTH = 48;
     const MAX_SLABS = 6;
     const OVERLAY_CONTRAST = [50, 99.5];   // per channel: median -> black
-    // Overlay colours by how many channels are ticked, not the dye colours:
-    // neighbouring dyes (the leak pairs) have near colours there (561 blue,
-    // 594 cyan). Two channels: green + magenta, overlap = white.
-    const OVERLAY_COLOURS = {
-        1: ['#FFFFFF'],
-        2: ['#00FF00', '#FF00FF'],
-        3: ['#FF0000', '#00FF00', '#0000FF'],
-        4: ['#FF0000', '#00FF00', '#0080FF', '#FF00FF'],
-        5: ['#FF0000', '#00FF00', '#0080FF', '#FF00FF', '#FFFF00'],
-    };
     const PREFETCH_EDGE = 8;
     const HIST_BINS = 1024;
     // Fraction of the projection's range above the floor that counts as
@@ -576,8 +566,12 @@ document.addEventListener('DOMContentLoaded', function () {
             state.slice / levelRatio(state.viewLevel)[spec.fixed]
         );
         const start = slabStart(pos);
-        const draw = (recs) => paintOverlay(recs, chs, Math.min(
-            pos - start, ...recs.map((r) => r.n - 1)));
+        const draw = (recs) => {
+            paintOverlay(recs, chs, Math.min(
+                pos - start, ...recs.map((r) => r.n - 1)));
+            viewerHint.textContent = HINT + ' · ' +
+                'overlay of ' + chs.length + ' channels';
+        };
         const cached = chs.map((c) => state.slabs.get(slabKey(c, start)));
         if (cached.every(Boolean)) {
             draw(cached);
@@ -591,8 +585,6 @@ document.addEventListener('DOMContentLoaded', function () {
             .then((loaded) => {
                 if (token !== state.loadToken) { return; }
                 draw(loaded);
-                viewerHint.textContent = HINT + ' · ' +
-                    'overlay of ' + chs.length + ' channels';
                 chs.forEach((c) => prefetchNeighbour(c, pos, start));
             })
             .catch(() => {
@@ -608,14 +600,18 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     /**
-     * Colour of the k-th drawn channel (palette by the number drawn).
+     * Colour of the k-th drawn channel: its dye colour, as in the matrix
+     * and the dye-line grid (colors.js), scaled to full brightness so a
+     * dark dye colour stays visible on black (same hue).
      * @param {object[]} chs Drawn channel records.
      * @param {number} k Index in chs.
      * @returns {string} CSS colour.
      */
     function overlayColour(chs, k) {
-        const pal = OVERLAY_COLOURS[chs.length] || OVERLAY_COLOURS[5];
-        return pal[k % pal.length];
+        const rgb = hexRgb(window.seeSpotColor(chs[k].name));
+        const top = Math.max(rgb[0], rgb[1], rgb[2], 1);
+        return '#' + rgb.map((v) => Math.round(v * 255 / top)
+            .toString(16).padStart(2, '0')).join('');
     }
 
     /** Build the overlay channel ticks; a ticked label shows its colour. */
