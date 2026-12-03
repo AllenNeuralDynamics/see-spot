@@ -430,6 +430,7 @@
                     <div class="bt-toggle-group" style="margin-bottom:6px;">
                         <button class="bt-toggle active" data-src="evidence">Evidence blocks</button>
                         <button class="bt-toggle" data-src="regions">Inspect regions</button>
+                        <button class="bt-toggle" data-src="both">Both</button>
                     </div>
                     <button id="bt-pipe-sample" class="bt-btn" style="display:none;margin-bottom:6px;">
                         Sample picked regions (0)</button>
@@ -493,6 +494,11 @@
                 <button id="bt-fill-grid" class="bt-btn" style="margin-bottom:8px;">
                     Auto-place grid (<span id="bt-grid-count">18</span>)
                 </button>
+                <div id="bt-tile-mode-note" class="bt-note" style="display:none;margin-bottom:8px;">
+                    Raw tiles: regions are picked per tile (click a tile in the grid).
+                    Run Diagnostics and Auto-place grid work on fused volumes only;
+                    use <b>P &middot; Pipeline result</b> &rarr; Inspect regions.
+                </div>
                 <div id="bt-region-warn" class="bt-note" style="display:none;margin-bottom:8px;"></div>
                 <div id="bt-region-list" style="max-height:190px;overflow-y:auto;"></div>
                 <button id="bt-clear-regions" class="bt-btn" style="margin-top:6px;display:none;">Clear all</button>
@@ -551,7 +557,16 @@
         </div>
 
         <div id="bt-main">
+            <div id="bt-tiles" style="display:none;margin-bottom:10px;">
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;font-size:12px;flex-wrap:wrap;">
+                    <b>Raw tiles</b>
+                    <span id="bt-tiles-note" class="bt-note" style="margin:0;"></span>
+                    <label style="margin-left:auto;"><input type="checkbox" id="bt-tiles-show" checked> show grid</label>
+                </div>
+                <div id="bt-tiles-grid" style="display:grid;gap:2px;"></div>
+            </div>
             <div id="bt-viewer-bar">
+                <span id="bt-tile-tag" class="bt-pill" style="display:none;"></span>
                 <div class="bt-toggle-group">
                     <div class="bt-toggle active" data-plane="XY">XY</div>
                     <div class="bt-toggle" data-plane="ZY">ZY</div>
@@ -590,13 +605,24 @@
                             <button class="bt-toggle" data-view="after">After</button>
                         </div>
                         <label style="font-size:12px;"><input type="checkbox" id="bt-pipe-zero"> flagged pairs = 0</label>
-                        <label style="font-size:12px;"><input type="checkbox" id="bt-pipe-spot" checked> spot-matrix rays</label>
+                        <label style="font-size:12px;"><input type="checkbox" id="bt-pipe-ci" checked> CI wedges</label>
+                        <label style="font-size:12px;" id="bt-pipe-spot-wrap"><input type="checkbox" id="bt-pipe-spot"> spot-matrix rays</label>
+                        <span class="bt-label" style="margin:0;">Zones</span>
+                        <select id="bt-pipe-zones" class="bt-select" style="width:auto;">
+                            <option value="off">off</option>
+                            <option value="support" selected>LEAN support</option>
+                            <option value="all">all sampled</option>
+                        </select>
                         <span class="bt-label" style="margin:0;">Colour</span>
                         <select id="bt-pipe-colour" class="bt-select" style="width:auto;">
                             <option value="owner" selected>Nearer dye ray (QC rule)</option>
                             <option value="band">Depth band</option>
                             <option value="block">Block</option>
+                            <option value="source">Source</option>
                         </select>
+                        <span class="bt-label" style="margin:0;">percentile &ge;</span>
+                        <input type="range" id="bt-pipe-pct" min="0" max="999" step="1" value="0" style="width:120px;">
+                        <span class="bt-mono" id="bt-pipe-pct-val" style="width:44px;">0.0</span>
                         <span class="bt-label" style="margin:0;">Points / panel</span>
                         <select id="bt-pipe-cap" class="bt-select" style="width:auto;">
                             <option value="1000">1 000</option>

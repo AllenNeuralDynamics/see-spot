@@ -143,6 +143,11 @@ document.addEventListener('DOMContentLoaded', function () {
     let matrixChart = null;
     let state = {
         basePath: '',
+        mode: 'fused',         // 'fused' or 'tiles' (raw acquisition tiles)
+        tiles: [],             // tiles mode: [{name, x, y, z, channels}]
+        tile: '',              // tiles mode: the tile in the viewer
+        tileGrid: null,        // tiles mode: {nx, ny, nz}
+        markedTiles: new Set(),  // tiles outlined in the mosaic
         channels: [],          // [{name, zarr_path, shape_zyx}]
         selected: new Set(),
         levels: [],            // [{level, shape_zyx}]
@@ -156,7 +161,8 @@ document.addEventListener('DOMContentLoaded', function () {
         sizeMode: 'cubic',
         side: 128,
         chunks: [128, 128, 128],
-        regions: [],           // [[z, y, x], ...] in level-0 voxels
+        regions: [],           // [[z, y, x], ...] level-0 voxels; in tiles
+                               // mode each array also has .tile
         result: null,
         hiddenRegions: new Set(),
         slabs: new Map(),      // key -> {data, n, rows, cols, start, hist}
@@ -189,6 +195,14 @@ document.addEventListener('DOMContentLoaded', function () {
     window.seeSpotBleedthroughState = state;
     // The pipeline view samples the picked regions with this block size.
     window.seeSpotBleedthroughBlockSize = () => blockSize();
+    // ... and sets the package's block (level, cubic side) as default.
+    window.seeSpotBleedthroughApplyBlock = (level, side) =>
+        applyBlock(level, side);
+    // ... and outlines the tiles its evidence came from.
+    window.seeSpotBleedthroughMarkTiles = (names) => {
+        state.markedTiles = new Set(names || []);
+        renderMosaic();
+    };
 
     /* ---------------- helpers ---------------- */
 
@@ -431,10 +445,20 @@ document.addEventListener('DOMContentLoaded', function () {
             state.regions.forEach((region, index) => {
                 const row = document.createElement('div');
                 row.className = 'bt-region';
+                const where = region.tile ? '<a href="#" class="tl" ' +
+                    'title="Open this tile">' + tileShort(region.tile) +
+                    '</a> ' : '';
                 row.innerHTML =
-                    '<span>#' + index + ' z' + region[0] + ' y' +
-                    region[1] + ' x' + region[2] + '</span>' +
+                    '<span>#' + index + ' ' + where + 'z' + region[0] +
+                    ' y' + region[1] + ' x' + region[2] + '</span>' +
                     '<span class="rm" title="Remove">&times;</span>';
+                const link = row.querySelector('.tl');
+                if (link) {
+                    link.addEventListener('click', (e) => {
+                        e.preventDefault();
+                        selectTile(region.tile);
+                    });
+                }
                 row.querySelector('.rm').addEventListener('click', () => {
                     state.regions.splice(index, 1);
                     updateRegions();
@@ -445,8 +469,13 @@ document.addEventListener('DOMContentLoaded', function () {
             clearRegionsBtn.style.display = 'block';
         }
         runBtn.textContent = 'Run Diagnostics (' + state.regions.length + ')';
+        // Raw tiles: the Diagnostics run reads one fused volume only.
         runBtn.disabled = state.regions.length === 0 ||
-            state.selected.size < 2;
+            state.selected.size < 2 || state.mode === 'tiles';
+        fillGridBtn.disabled = state.mode === 'tiles';
+        el('bt-tile-mode-note').style.display =
+            state.mode === 'tiles' ? 'block' : 'none';
+        renderMosaic();
         updateSizeNote();
         updateRegionWarning();
     }
@@ -776,7 +805,7 @@ document.addEventListener('DOMContentLoaded', function () {
      */
     function slabKey(ch, start) {
         const b = viewBox();
-        return [ch.name, state.plane, state.viewLevel, start,
+        return [state.tile, ch.name, state.plane, state.viewLevel, start,
                 b.row0, b.row1, b.col0, b.col1].join('|');
     }
 
@@ -1075,7 +1104,7 @@ document.addEventListener('DOMContentLoaded', function () {
             return;   // too deep to hold; slabs remain the only source
         }
 
-        const key = [ch.name, state.plane, state.viewLevel,
+        const key = [state.tile, ch.name, state.plane, state.viewLevel,
                      box.row0, box.row1, box.col0, box.col1].join('|');
         if (state.volumeKey === key || state.volumeLoading === key) {
             return;
@@ -1224,6 +1253,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const size = blockSize();
 
         state.regions.forEach((region, index) => {
+            if (region.tile && region.tile !== state.tile) { return; }
             const frac = volumeToView(region[spec.row], region[spec.col]);
             const fracRow = frac[0];
             const fracCol = frac[1];
@@ -1253,6 +1283,7 @@ document.addEventListener('DOMContentLoaded', function () {
         region[spec.fixed] = state.slice;
         region[spec.row] = mapped[0];
         region[spec.col] = mapped[1];
+        if (state.mode === 'tiles') { region.tile = state.tile; }
         state.regions.push(region);
         updateRegions();
         drawPins();
@@ -1265,6 +1296,194 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     /* ---------------- detect ---------------- */
+
+    /**
+     * Load one volume's channels and pyramid into the viewer.
+     * @param {object} data /detect or /tile-info payload.
+     * @param {boolean} keepSize Keep the analysis level and block side
+     *     (switching tiles of one dataset); otherwise choose defaults.
+     */
+    function applyVolume(data, keepSize) {
+        const keepView = keepSize ? viewChannel.value : '';
+        state.channels = data.channels;
+        state.selected = new Set(data.channels.map((c) => c.name));
+        state.levels = data.levels;
+        state.shape0 = data.shape_zyx;
+        state.chunks = data.chunks_zyx;
+        state.voxelZyx = data.voxel_size_zyx;
+        state.slice = Math.floor(data.shape_zyx[0] / 2);
+
+        // Analysis level. Coarser levels read far less data, so
+        // many more regions are affordable -- which matters more
+        // for a trustworthy coefficient than full resolution.
+        levelSelect.innerHTML = data.levels.map((l) => {
+            const um = (data.voxel_size_zyx[2] *
+                (data.shape_zyx[2] / l.shape_zyx[2])).toFixed(3);
+            return '<option value="' + l.level + '">L' + l.level +
+                '  ' + um + ' µm/vox  ' +
+                l.shape_zyx.join('×') + '</option>';
+        }).join('');
+        if (!keepSize || state.level >= data.levels.length) {
+            state.level = chooseAnalysisLevel();
+            state.targetFieldUm =
+                DEFAULT_BLOCK_SIDE * lateralUmAt(state.level);
+            state.settingSide = true;
+            sideSlider.noUiSlider.set(DEFAULT_BLOCK_SIDE);
+            state.settingSide = false;
+        }
+        levelSelect.value = String(state.level);
+        applyLevel();
+        viewChannel.innerHTML = data.channels
+            .map((c) => '<option>' + c.name + '</option>').join('');
+        if (keepView && data.channels.some((c) => c.name === keepView)) {
+            viewChannel.value = keepView;
+        } else if (data.channels.length > 1) {
+            viewChannel.selectedIndex = 1;
+        }
+        const tag = el('bt-tile-tag');
+        tag.style.display = state.mode === 'tiles' ? '' : 'none';
+        tag.textContent = state.mode === 'tiles'
+            ? 'tile ' + tileShort(state.tile) : '';
+        renderChannels();
+        buildSliceSlider();
+        updateNullNote();
+        refreshView();
+    }
+
+    /**
+     * Set the analysis level and a cubic block side (the package block).
+     * @param {number} level Pyramid level.
+     * @param {number} side Block side in voxels of that level.
+     */
+    function applyBlock(level, side) {
+        if (!state.levels.length || level >= state.levels.length) { return; }
+        state.level = level;
+        levelSelect.value = String(level);
+        state.sizeMode = 'cubic';
+        el('bt-sidebar').querySelectorAll('.bt-toggle[data-mode]')
+            .forEach((b) => b.classList.toggle('active',
+                b.dataset.mode === 'cubic'));
+        el('bt-cubic').style.display = '';
+        el('bt-custom').style.display = 'none';
+        sideSlider.noUiSlider.set(Math.min(MAX_BLOCK_SIDE, side));
+        state.targetFieldUm = state.side * lateralUmAt(level);
+        applyLevel();
+        updateRegions();
+    }
+
+    /**
+     * Short label of a tile name: "X4 Y5" (Z added when not 0).
+     * @param {string} name e.g. "Tile_X_0004_Y_0005_Z_0000".
+     * @returns {string} Label.
+     */
+    function tileShort(name) {
+        const m = /X_(\d+)_Y_(\d+)_Z_(\d+)/i.exec(name || '');
+        if (!m) { return name || ''; }
+        const z = parseInt(m[3], 10);
+        return 'X' + parseInt(m[1], 10) + ' Y' + parseInt(m[2], 10) +
+            (z ? ' Z' + z : '');
+    }
+
+    /** Draw the raw-tile mosaic (tiles placed by their X/Y index). */
+    function renderMosaic() {
+        const box = el('bt-tiles-grid');
+        if (state.mode !== 'tiles' || !state.tileGrid) {
+            box.innerHTML = '';
+            return;
+        }
+        const show = el('bt-tiles-show').checked;
+        box.style.display = show ? 'grid' : 'none';
+        const nx = state.tileGrid.nx;
+        const cell = Math.max(28, Math.min(72, Math.floor(760 / nx)));
+        box.style.gridTemplateColumns = 'repeat(' + nx + ', ' + cell + 'px)';
+        const counts = new Map();
+        state.regions.forEach((r) => {
+            if (r.tile) { counts.set(r.tile, (counts.get(r.tile) || 0) + 1); }
+        });
+        const ch = viewChannel.value;
+        const last = state.levels.length - 1;
+        const zMid = last >= 0
+            ? Math.floor(state.levels[last].shape_zyx[0] / 2) : 0;
+        const wanted = state.tiles.map((t) => t.name + '|' + ch).join(',');
+        if (box.dataset.key !== wanted) {
+            // (Re)build the cells; thumbnails only when channel/tiles change.
+            box.dataset.key = wanted;
+            box.innerHTML = '';
+            state.tiles.forEach((tile) => {
+                const node = document.createElement('div');
+                node.className = 'bt-tile';
+                node.dataset.tile = tile.name;
+                node.style.cssText = 'position:relative;cursor:pointer;' +
+                    'width:' + cell + 'px;height:' + cell + 'px;' +
+                    'background:#111;grid-column:' + (tile.x + 1) +
+                    ';grid-row:' + (tile.y + 1) + ';';
+                node.title = tile.name;
+                const uri = tile.channels[ch];
+                if (uri) {
+                    const img = document.createElement('img');
+                    img.loading = 'lazy';
+                    img.style.cssText = 'width:100%;height:100%;' +
+                        'object-fit:cover;display:block;';
+                    img.src = '/api/bleedthrough/plane?zarr_path=' +
+                        encodeURIComponent(uri) + '&plane=XY&position=' +
+                        zMid + '&level=' + last;
+                    node.appendChild(img);
+                }
+                const badge = document.createElement('span');
+                badge.className = 'bt-tile-badge';
+                badge.style.cssText = 'position:absolute;right:1px;top:1px;' +
+                    'font-size:9px;background:#FFC107;color:#000;' +
+                    'border-radius:6px;padding:0 3px;display:none;';
+                node.appendChild(badge);
+                node.addEventListener('click', () => selectTile(tile.name));
+                box.appendChild(node);
+            });
+        }
+        box.querySelectorAll('.bt-tile').forEach((node) => {
+            const name = node.dataset.tile;
+            const on = name === state.tile;
+            const marked = state.markedTiles.has(name);
+            node.style.outline = on ? '3px solid #2196F3'
+                : (marked ? '2px solid #FF9800' : 'none');
+            node.style.outlineOffset = '-2px';
+            const n = counts.get(name) || 0;
+            const badge = node.querySelector('.bt-tile-badge');
+            badge.textContent = n;
+            badge.style.display = n ? '' : 'none';
+        });
+        el('bt-tiles-note').innerHTML = 'click a tile to open it' +
+            ' &middot; <span style="color:#2196F3;">&#9632;</span> open' +
+            (state.markedTiles.size ? ' &middot; <span style="color:' +
+                '#FF9800;">&#9632;</span> evidence tiles of the loaded ' +
+                'result' : '') + ' &middot; badge = picked regions' +
+            ' &middot; raw tiles: no channel registration';
+    }
+
+    /**
+     * Open one raw tile in the viewer (keeps level, side and regions).
+     * @param {string} name Tile name.
+     */
+    function selectTile(name) {
+        if (state.mode !== 'tiles' || !name) { return; }
+        if (name === state.tile && state.levels.length) {
+            renderMosaic();
+            return;
+        }
+        detectStatus.textContent = 'opening ' + tileShort(name) + '…';
+        fetch('/api/bleedthrough/tile-info?base_path=' +
+            encodeURIComponent(state.basePath) + '&tile=' +
+            encodeURIComponent(name))
+            .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+            .then(({ ok, d }) => {
+                if (!ok) { throw new Error(d.error || 'tile failed'); }
+                state.tile = name;
+                applyVolume(d, true);
+                detectStatus.textContent = 'tile ' + tileShort(name) +
+                    ' · ' + d.shape_zyx.join(' x ');
+                updateRegions();
+            })
+            .catch((e) => toast('Tile failed: ' + e.message, 'error'));
+    }
 
     /** Detect channels and grid metadata for the current path. */
     function detect() {
@@ -1286,45 +1505,38 @@ document.addEventListener('DOMContentLoaded', function () {
                     toast(data.error || 'Detection failed', 'error');
                     return;
                 }
+                const tiles = data.mode === 'tiles';
+                // A repeated detect of the same folder keeps the open tile.
+                const keep = tiles && basePath === state.basePath &&
+                    state.tile && state.tile !== data.tile &&
+                    data.tiles.some((t) => t.name === state.tile)
+                    ? state.tile : '';
+                if (basePath !== state.basePath ||
+                        tiles !== (state.mode === 'tiles')) {
+                    // Regions belong to the volume (or tiles) they were
+                    // picked on.
+                    state.regions = [];
+                }
                 state.basePath = basePath;
-                state.channels = data.channels;
-                state.selected = new Set(data.channels.map((c) => c.name));
-                state.levels = data.levels;
-                state.shape0 = data.shape_zyx;
-                state.chunks = data.chunks_zyx;
-                state.voxelZyx = data.voxel_size_zyx;
-                state.slice = Math.floor(data.shape_zyx[0] / 2);
-
-                // Analysis level. Coarser levels read far less data, so
-                // many more regions are affordable -- which matters more
-                // for a trustworthy coefficient than full resolution.
-                levelSelect.innerHTML = data.levels.map((l) => {
-                    const um = (data.voxel_size_zyx[2] *
-                        (data.shape_zyx[2] / l.shape_zyx[2])).toFixed(3);
-                    return '<option value="' + l.level + '">L' + l.level +
-                        '  ' + um + ' µm/vox  ' +
-                        l.shape_zyx.join('×') + '</option>';
-                }).join('');
-                state.level = chooseAnalysisLevel();
-                levelSelect.value = String(state.level);
-                state.targetFieldUm =
-                    DEFAULT_BLOCK_SIDE * lateralUmAt(state.level);
-                state.settingSide = true;
-                sideSlider.noUiSlider.set(DEFAULT_BLOCK_SIDE);
-                state.settingSide = false;
-                applyLevel();
-                detectStatus.innerHTML = data.channels.length +
-                    ' channels &middot; ' + data.shape_zyx.join(' x ') +
-                    ' &middot; ' + data.levels.length + ' levels';
-                viewChannel.innerHTML = data.channels
-                    .map((c) => '<option>' + c.name + '</option>').join('');
-                if (data.channels.length > 1) { viewChannel.selectedIndex = 1; }
-
-                renderChannels();
-                buildSliceSlider();
-                updateNullNote();
+                state.mode = tiles ? 'tiles' : 'fused';
+                state.tiles = tiles ? data.tiles : [];
+                state.tileGrid = tiles ? data.grid : null;
+                state.tile = tiles ? data.tile : '';
+                applyVolume(data, false);
+                detectStatus.innerHTML = tiles
+                    ? data.tiles.length + ' raw tiles (' + data.grid.nx +
+                      ' &times; ' + data.grid.ny + ') &middot; ' +
+                      data.channels.length + ' channels &middot; ' +
+                      'tile ' + data.shape_zyx.join(' x ') +
+                      (data.incomplete && data.incomplete.length
+                          ? ' &middot; ' + data.incomplete.length +
+                            ' incomplete skipped' : '')
+                    : data.channels.length + ' channels &middot; ' +
+                      data.shape_zyx.join(' x ') + ' &middot; ' +
+                      data.levels.length + ' levels';
+                el('bt-tiles').style.display = tiles ? 'block' : 'none';
                 updateRegions();
-                refreshView();
+                if (keep) { selectTile(keep); }
             })
             .catch((error) => {
                 detectStatus.textContent = 'Detection failed';
@@ -1339,6 +1551,8 @@ document.addEventListener('DOMContentLoaded', function () {
         detectTimer = setTimeout(detect, 700);
     });
     detectBtn.addEventListener('click', detect);
+    el('bt-tiles-show').addEventListener('change', renderMosaic);
+    viewChannel.addEventListener('change', renderMosaic);
     datasetSelect.addEventListener('change', function () {
         if (this.value) {
             pathInput.value = this.value;
