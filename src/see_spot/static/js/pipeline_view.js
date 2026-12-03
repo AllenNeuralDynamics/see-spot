@@ -655,21 +655,6 @@
             }, true);
         }
 
-        function renderFigures() {
-            const files = P.result.files || {};
-            [['coverage', 'bt-pipe-cov']]
-                .forEach(([key, id]) => {
-                    const img = el(id);
-                    if (files[key]) {
-                        img.src = API + '/file?path=' + q(P.path) + '&rel=' +
-                            q(files[key]);
-                        img.parentNode.style.display = '';
-                    } else {
-                        img.parentNode.style.display = 'none';
-                    }
-                });
-        }
-
         /* ---------- dye-line grid ---------- */
 
         function axisRanges(D, vals, vis) {
@@ -1101,7 +1086,6 @@
             if (ph) { ph.style.display = 'none'; }
             renderHeader();
             renderMatrix();
-            renderFigures();
             renderGrid();
         }
 
