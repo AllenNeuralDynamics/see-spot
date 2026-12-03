@@ -365,6 +365,8 @@
                         '<option value="' + m + '"' +
                         (m === P.method ? ' selected' : '') + '>' + m +
                         '</option>').join('');
+                    el('bt-pipe-method-wrap').style.display =
+                        methods.length > 1 ? '' : 'none';
                     el('bt-pipe-status').textContent = pts
                         ? pts.n.toLocaleString() + ' points in ' +
                           res.manifest.blocks.length + ' evidence blocks'
@@ -584,14 +586,13 @@
                 : (parts[0] || '');
         }
 
-        /** Header: the dataset name and the raw dataset it comes from. */
+        /** Header: the name of the raw dataset the result comes from. */
         function renderHeader() {
             const r = rec();
-            const src = sourceDataset(
-                (P.result.config || {}).input || r.input);
-            el('bt-pipe-header').innerHTML = '<b style="font-size:16px;">' +
-                r.dataset + '</b>' + (src ? '<span class="bt-mono" ' +
-                'style="color:#555;">' + src + '</span>' : '');
+            const name = sourceDataset(
+                (P.result.config || {}).input || r.input) || r.dataset;
+            el('bt-pipe-header').innerHTML = '<b class="bt-mono" ' +
+                'style="font-size:15px;">' + name + '</b>';
         }
 
         function renderMatrix() {
