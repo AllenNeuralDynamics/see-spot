@@ -136,6 +136,11 @@ class TestDetectEndpoint(unittest.TestCase):
         ):
             p.start()
             self.addCleanup(p.stop)
+        from see_spot import bleedthrough_api as api
+
+        warm = mock.patch.object(api, "warm_atlas")
+        self.warm = warm.start()
+        self.addCleanup(warm.stop)
 
     def test_detect_tiles_mode(self):
         """A raw-tile folder answers in tile mode with the first tile."""
@@ -143,6 +148,8 @@ class TestDetectEndpoint(unittest.TestCase):
             "/api/bleedthrough/detect", json={"base_path": BASE}
         )
         self.assertEqual(r.status_code, 200, r.text)
+        # the mosaic of the channel the page shows first starts building
+        self.warm.assert_called_once_with(BASE, "561")
         d = r.json()
         self.assertEqual(d["mode"], "tiles")
         self.assertEqual(d["tile"], T0)
@@ -509,6 +516,54 @@ class TestTileAtlas(unittest.TestCase):
         ):
             r = client.get(api, params={"base_path": BASE, "channel": "561"})
         self.assertEqual(r.status_code, 502)
+
+
+class TestTileAtlasWarm(TestTileAtlas):
+    """Detect starts the build; a request during the build waits for it."""
+
+    def test_warm_then_request(self):
+        """One build for warm + request; a failed warm is rebuilt."""
+        import threading
+
+        gate = threading.Event()
+        calls = []
+        real = zr.tile_thumbnails
+
+        def slow(base, ch):
+            """Hold the warm build until the request is waiting."""
+            calls.append(ch)
+            gate.wait(5)
+            return real(base, ch)
+
+        with mock.patch.object(zr, "tile_thumbnails", slow):
+            self.api.warm_atlas(BASE, "561")
+            self.api.warm_atlas(BASE, "561")  # already running: no-op
+            got = []
+            t = threading.Thread(
+                target=lambda: got.append(self.api.tile_atlas(BASE, "561"))
+            )
+            t.start()
+            gate.set()
+            t.join(5)
+        self.assertEqual(calls, ["561"])
+        self.assertIs(got[0], self.api._thumbs_cache[(BASE, "561")])
+        self.api.warm_atlas(BASE, "561")  # cached: no-op
+        self.assertEqual(self.api._atlas_inflight, {})
+
+        def boom(base, ch):
+            """A warm build that fails."""
+            raise OSError("network")
+
+        with mock.patch.object(zr, "tile_thumbnails", boom):
+            self.api.warm_atlas(BASE, "488")
+            fut = self.api._atlas_inflight.get((BASE, "488"))
+            with self.assertRaises(OSError):
+                fut.result(5)
+        with mock.patch.object(
+            self.api, "_atlas_inflight", {(BASE, "488"): fut}
+        ):
+            body = self.api.tile_atlas(BASE, "488")
+        self.assertTrue(body.startswith(b"\x89PNG"))
 
 
 class TestTileAtlasEdges(TestTileAtlas):

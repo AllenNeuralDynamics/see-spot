@@ -829,6 +829,10 @@ def _detect(base_path: str) -> Dict[str, Any]:
     """
     tiles = zarr_reader.detect_tiles(base_path)
     if tiles["tiles"]:
+        # The page shows the second channel first (bleedthrough.js
+        # applyVolume); build its mosaic while the metadata is read.
+        names = tiles["channels"]
+        warm_atlas(base_path, names[1] if len(names) > 1 else names[0])
         first = tiles["tiles"][0]["name"]
         channels = zarr_reader.tile_channels(base_path, first)
         out = _volume_payload(base_path, channels)
@@ -902,12 +906,17 @@ _thumbs_cache: "OrderedDict[Tuple[str, str], bytes]" = OrderedDict()
 _THUMBS_LIMIT = 8
 
 
+_atlas_inflight: Dict[Tuple[str, str], Any] = {}  # key -> Future (warm)
+_warm_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="atlas")
+
+
 def tile_atlas(base_path: str, channel: str, cell: int = THUMB_CELL) -> bytes:
     """One PNG holding every tile's thumbnail at its grid position.
 
     Tile ``(x, y)`` fills the ``cell`` x ``cell`` square at column x,
     row y (centred, aspect kept, strided down to fit), each stretched on
-    its own like ``/plane``. Cached per path and channel.
+    its own like ``/plane``. Cached per path and channel; a build that
+    :func:`warm_atlas` already started is awaited, not repeated.
 
     Args:
         base_path: ``s3://`` URI of the raw-tile folder.
@@ -920,8 +929,55 @@ def tile_atlas(base_path: str, channel: str, cell: int = THUMB_CELL) -> bytes:
     key = (base_path.rstrip("/"), str(channel))
     with _jobs_lock:
         hit = _thumbs_cache.get(key)
+        running = _atlas_inflight.get(key)
     if hit is not None:
         return hit
+    if running is not None:
+        try:
+            return running.result()
+        except Exception:  # the warm build failed: build here and report
+            pass
+    return _build_atlas(base_path, channel, cell)
+
+
+def warm_atlas(base_path: str, channel: str) -> None:
+    """Start building the atlas in the background (no-op when cached).
+
+    ``/detect`` calls it as soon as it knows the tiles, so the mosaic
+    does not wait for the rest of the detect payload plus a second
+    request.
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        channel: Channel name the page will show first.
+    """
+    key = (base_path.rstrip("/"), str(channel))
+    with _jobs_lock:
+        if key in _thumbs_cache or key in _atlas_inflight:
+            return
+        future = _warm_pool.submit(_build_atlas, base_path, channel, THUMB_CELL)
+        _atlas_inflight[key] = future
+
+    def _done(_):
+        """Forget the finished build (its result is in the cache)."""
+        with _jobs_lock:
+            _atlas_inflight.pop(key, None)
+
+    future.add_done_callback(_done)
+
+
+def _build_atlas(base_path: str, channel: str, cell: int) -> bytes:
+    """Read the thumbnails and write the atlas PNG (see :func:`tile_atlas`).
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        channel: Channel name.
+        cell: Square size of one tile, pixels.
+
+    Returns:
+        PNG bytes, also stored in the cache.
+    """
+    key = (base_path.rstrip("/"), str(channel))
     info = zarr_reader.detect_tiles(base_path)
     planes = zarr_reader.tile_thumbnails(base_path, channel)
     grid = info["grid"]
