@@ -1,0 +1,43 @@
+name: synth
+input: /tmp/sbu_fixture_q97b90q0/tiles
+channels:
+- '488'
+- '561'
+- '594'
+- '638'
+level: 0
+probe_level: 2
+block_voxel_um:
+- 1.0
+- 0.25
+- 0.25
+edge_vox: 8
+block: 64
+known_leaks:
+- 594->561
+coloc_known: []
+registration_sensitive: untested
+tile_pattern: '{tile}_ch_{channel}.ome.zarr'
+tile_regex: (Tile_.*)_ch_(\d+)\.ome\.zarr$
+tiles: null
+mask_rule: any_signal
+any_signal_pct: 10.0
+stride_probe: 4
+tissue_min: 0.9
+selection:
+  arm: R
+  strata: xy_depth
+  n_tiles: 4
+  blocks_per_tile: 2
+  n_bands: 2
+  n_groups: 2
+  tiles_per_batch: 2
+  adapt_tiles: 3
+  min_tiles_stop: 4
+  b_check: 12
+  b_final: 12
+  seed:
+    A: 303
+    R: 404
+  max_batches: null
+spot_reference: null

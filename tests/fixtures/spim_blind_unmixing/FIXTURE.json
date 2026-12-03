@@ -1,0 +1,28 @@
+{
+ "package_commit": "d1d736f7818d7169419d8bf10f7165d4d58c3f13",
+ "viewer_schema": "spim-blind-unmixing-viewer/1.1",
+ "unmixing_schema": "spim-blind-unmixing/1.0",
+ "cap": 280,
+ "root": "synth/image_blind_spectral_unmixing",
+ "zones_rows_kept": {
+  "viewer/zones_lean.parquet": [
+   400,
+   21106
+  ]
+ },
+ "note": "zones tables are trimmed to a seeded sample per support dye; all else is as written",
+ "files": [
+  "config.yaml",
+  "comparison.json",
+  "viewer/manifest.json",
+  "viewer/points.parquet",
+  "lean/unmixing.json",
+  "viewer/zones_lean.parquet"
+ ],
+ "true_alpha": {
+  "594->561": 0.5,
+  "638->594": 0.1
+ },
+ "created": "2026-12-03T14:25:46.347166+00:00",
+ "source": "spim-blind-unmixing scripts/make_viewer_fixture.py (synthetic 2x2 tiles)"
+}
