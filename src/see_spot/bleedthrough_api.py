@@ -1325,6 +1325,22 @@ async def composite(payload: Dict[str, Any]):
         return JSONResponse(status_code=500, content={"error": str(err)})
 
 
+def _voxel_um(zarr_path: str) -> List[float]:
+    """Level-0 voxel size of a zarr (cached metadata; boto fallback).
+
+    Args:
+        zarr_path: ``s3://`` URI.
+
+    Returns:
+        z, y, x in micrometres.
+    """
+    try:
+        info = zarr_reader.zarr_store.read_multiscale_metadata(zarr_path)
+        return [float(v) for v in info.voxel_size_zyx]
+    except ZarrMetadataError:
+        return list(ng_utils.read_zarr_resolution_boto(zarr_path))
+
+
 @router.post("/ng-link")
 async def ng_link(payload: Dict[str, Any]):
     """Build a Neuroglancer link centred on one voxel.
@@ -1362,18 +1378,17 @@ async def ng_link(payload: Dict[str, Any]):
         logger.warning("ng-link range read failed: %s", err)
         ranges = None
     try:
-        url = await run_in_threadpool(
-            ng_utils.create_link_no_upload,
+        voxel = await run_in_threadpool(_voxel_um, paths[0])
+        url = ng_utils.create_pair_link(
             paths,
-            annotation_color=body.get("annotation_color", "#FFFF00"),
-            cross_section_scale=body.get("cross_section_scale", 0.2),
-            cell_id=body.get("cell_id", 0),
-            spot_id=body.get("spot_id", 0),
-            position=[x, y, z, 0],
-            point_annotation=[x, y, z, 0.5, 0],
+            voxel,
+            [z, y, x],
             visible_channels=visible,
             ranges=ranges,
             layout=body.get("layout", "xy"),
+            cross_section_scale=body.get("cross_section_scale", 0.2),
+            annotation_color=body.get("annotation_color", "#FFFF00"),
+            spot_id=body.get("spot_id", 0),
         )
     except Exception as err:
         logger.error("ng-link failed: %s", err, exc_info=True)

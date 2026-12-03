@@ -82,8 +82,6 @@ def create_link_no_upload(
     point_annotation=None,
     output_folder=None,
     visible_channels=None,
-    ranges=None,
-    layout=None,
 ):
     """
     Create a Neuroglancer JSON file for multiple channels with a single point annotation.
@@ -106,10 +104,6 @@ def create_link_no_upload(
         as a layer but starts hidden, so a pairwise view does not open
         with every channel blended over every other. None, the default,
         leaves all channels visible.
-    ranges (dict, optional): Path -> (min, max) display range of that
-        layer; layers not listed keep ``[90, max_dr]``.
-    layout (str, optional): Neuroglancer layout, e.g. ``"xy"`` for the
-        single y-x cross-section; None keeps the default 4-panel view.
 
     Returns:
     str: URL to the Neuroglancer link
@@ -166,13 +160,7 @@ def create_link_no_upload(
             "type": "image",
             "source": fused_path,
             "channel": 0,
-            "shaderControls": {
-                "normalized": {
-                    "range": list(
-                        (ranges or {}).get(fused_path, (90, max_dr))
-                    )
-                }
-            },
+            "shaderControls": {"normalized": {"range": [90, max_dr]}},
             "shader": {
                 "color": hex_str,
                 "emitter": "RGB",
@@ -269,12 +257,124 @@ def create_link_no_upload(
     state_dict["layers"].append(annotation_layer)
     state_dict["crossSectionScale"] = cross_section_scale
     state_dict["position"] = position
-    if layout is not None:
-        state_dict["layout"] = layout
 
     direct_url = create_direct_neuroglancer_url(state_dict)
 
     return direct_url
+
+
+def create_pair_link(
+    zarr_paths,
+    voxel_zyx_um,
+    position_zyx,
+    visible_channels=None,
+    ranges=None,
+    layout="xy",
+    cross_section_scale=0.2,
+    annotation_color="#FFFF00",
+    spot_id=0,
+    base_url="https://neuroglancer-demo.appspot.com",
+):
+    """Neuroglancer link of a few channels centred on one voxel.
+
+    Builds the state directly (same layers as
+    :func:`create_link_no_upload`), without ``ng_link.NgState``: that
+    class builds a unit registry per axis (~1 s per link) and writes a
+    JSON file to the working directory.
+
+    Parameters
+    ----------
+    zarr_paths : list of str
+        One ``s3://`` zarr URI per channel (``ch_<wavelength>`` in it).
+    voxel_zyx_um : sequence of float
+        Level-0 voxel size, z, y, x, in micrometres.
+    position_zyx : sequence of int
+        Voxel to centre on and mark, level-0 z, y, x.
+    visible_channels : iterable, optional
+        Wavelengths that start visible; None shows all.
+    ranges : dict, optional
+        Path -> (min, max) display range; missing layers use [90, 1200].
+    layout : str, optional
+        Neuroglancer layout; ``"xy"`` is the single y-x cross-section.
+    cross_section_scale : float
+        Zoom of the cross-section view.
+    annotation_color : str
+        Colour of the point annotation.
+    spot_id : int or str
+        Id of the point annotation.
+    base_url : str
+        Neuroglancer deployment.
+
+    Returns
+    -------
+    str
+        The direct URL (state in the fragment).
+    """
+    vz, vy, vx = (float(v) * 1e-6 for v in voxel_zyx_um)
+    wanted = None
+    if visible_channels is not None:
+        wanted = {int(c) for c in visible_channels}
+    layers = []
+    for path in zarr_paths:
+        match = re.search(r"(ch|CH|channel)_(\d+)", path)
+        if not match:
+            raise ValueError(f"no channel number in path: {path}")
+        channel = int(match.group(2))
+        colour = f"#{wavelength_to_hex_pure_colours(channel):06x}"
+        layers.append(
+            {
+                "type": "image",
+                "source": f"zarr://{path}",
+                "localDimensions": {"c'": [1, ""]},
+                "shaderControls": {
+                    "normalized": {
+                        "range": list((ranges or {}).get(path, (90, 1200)))
+                    }
+                },
+                "shader": (
+                    f'#uicontrol vec3 color color(default="{colour}")\n'
+                    "#uicontrol invlerp normalized\n"
+                    "void main() {\nemitRGB(color * normalized());\n}"
+                ),
+                "visible": wanted is None or channel in wanted,
+                "opacity": 1.0,
+                "name": f"CH_{channel}",
+                "blend": "additive",
+            }
+        )
+    z, y, x = (int(v) for v in position_zyx)
+    layers.append(
+        {
+            "type": "annotation",
+            "name": f"Spot {spot_id}",
+            "tab": "annotations",
+            "visible": True,
+            "annotationColor": annotation_color,
+            "crossSectionAnnotationSpacing": 3.0,
+            "projectionAnnotationSpacing": 10,
+            "tool": "annotatePoint",
+            "annotations": [
+                {"type": "point", "id": str(spot_id),
+                 "point": [x, y, z, 0.5, 0]}
+            ],
+        }
+    )
+    state = {
+        "dimensions": {
+            "x": [vx, "m"],
+            "y": [vy, "m"],
+            "z": [vz, "m"],
+            "c'": [1, ""],
+            "t": [0.001, "s"],
+        },
+        "layers": layers,
+        "showAxisLines": True,
+        "showScaleBar": True,
+        "crossSectionScale": cross_section_scale,
+        "position": [x, y, z, 0],
+        "layout": layout,
+    }
+    return create_direct_neuroglancer_url(state, base_url=base_url)
 
 
 def create_link_from_json(
