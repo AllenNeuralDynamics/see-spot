@@ -376,6 +376,7 @@
                     el('bt-pipe-spot-wrap').style.display = ref ? '' : 'none';
                     useConfig(res);
                     initView();
+                    showGridTile();
                 })
                 .catch((e) => {
                     el('bt-pipe-status').textContent = '';
@@ -402,9 +403,25 @@
             }
             if (input && !diagState().basePath &&
                     window.seeSpotBleedthroughOpen) {
-                return window.seeSpotBleedthroughOpen(input);
+                // No slab yet: it would share the bandwidth with the
+                // points; showGridTile opens a tile once the grid is drawn.
+                return window.seeSpotBleedthroughOpen(input, { defer: true });
             }
             return Promise.resolve();
+        }
+
+        /**
+         * Open in the slice viewer the tile the grid shows (else the first
+         * evidence tile; else the first raw tile), after the grid is drawn.
+         */
+        function showGridTile() {
+            if (!window.seeSpotBleedthroughShowTile ||
+                    diagState().mode !== 'tiles') { return; }
+            const D = current();
+            const tiles = (rec().selection || {}).tiles || [];
+            const shown = D && P.mode === 'block' && P.block &&
+                !String(P.block).startsWith('block:') ? P.block : '';
+            window.seeSpotBleedthroughShowTile(shown || tiles[0] || '');
         }
 
         /**
@@ -1080,20 +1097,41 @@
                 'padding:6px 12px;">Open ' + (b.tile ? 'raw tile'
                     : 'fused volume') +
                 ' in Neuroglancer &#8599;</button>';
-            el('bt-pipe-ng').addEventListener('click', function () {
-                this.disabled = true;
-                getJSON('/api/bleedthrough/ng-link', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        zarr_paths: names.map((c) => (b.zarr || {})[c])
-                            .filter(Boolean),
-                        position: [D.z[row], D.y[row], D.x[row]],
-                        channels: pair
-                    })
+            // Ask for the link now: its display range is read from S3
+            // (~0.3-1 s), so it is usually ready when the button is
+            // clicked and the tab opens at once.
+            const link = getJSON('/api/bleedthrough/ng-link', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    zarr_paths: names.map((c) => (b.zarr || {})[c])
+                        .filter(Boolean),
+                    position: [D.z[row], D.y[row], D.x[row]],
+                    channels: pair
                 })
-                    .then((d) => window.open(d.url, '_blank'))
-                    .catch((e) => toast('Link failed: ' + e.message, 'error'))
+            });
+            let url = null;
+            let failed = null;
+            link.then((d) => { url = d.url; }, (e) => { failed = e; });
+            el('bt-pipe-ng').addEventListener('click', function () {
+                if (url) { window.open(url, '_blank'); return; }
+                if (failed) {
+                    toast('Link failed: ' + failed.message, 'error');
+                    return;
+                }
+                // Not ready yet: open the tab inside the click (a pop-up
+                // blocker allows that) and point it at the link later.
+                const tab = window.open('', '_blank');
+                this.disabled = true;
+                link.then((d) => {
+                    if (tab) { tab.location = d.url; } else {
+                        window.open(d.url, '_blank');
+                    }
+                })
+                    .catch((e) => {
+                        if (tab) { tab.close(); }
+                        toast('Link failed: ' + e.message, 'error');
+                    })
                     .finally(() => { this.disabled = false; });
             });
         }

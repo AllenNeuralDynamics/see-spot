@@ -94,6 +94,7 @@ document.addEventListener('DOMContentLoaded', function () {
         slabDepth: DEFAULT_SLAB_DEPTH,
         loadToken: 0,
         viewReady: false,
+        viewDeferred: false,   // tiles detected, no slab read yet
         crop: null,            // {row0,row1,col0,col1} at view level
         zoomed: false,         // crop set by wheel/drag (not auto-fit)
         autoFitDone: false,
@@ -113,8 +114,11 @@ document.addEventListener('DOMContentLoaded', function () {
         renderMosaic();
     };
     // Resolves once the tile map image is loaded, so the page can hold
-    // heavier requests until then.
-    window.seeSpotBleedthroughOpen = (path) => detect(path);
+    // heavier requests until then. With {defer: true} no slab is read
+    // until seeSpotBleedthroughShowTile names the tile to show.
+    window.seeSpotBleedthroughOpen = (path, opts) => detect(path, opts);
+    window.seeSpotBleedthroughShowTile = (name) => selectTile(
+        name || state.tile);
 
     /* ---------------- helpers ---------------- */
 
@@ -859,7 +863,7 @@ document.addEventListener('DOMContentLoaded', function () {
      * different plane orientation, level or channel.
      */
     function refreshView() {
-        if (!state.levels.length) { return; }
+        if (!state.levels.length || state.viewDeferred) { return; }
         state.viewLevel = chooseLevel(state.plane);
         state.crop = null;
         setSlabDepth();
@@ -1021,8 +1025,10 @@ document.addEventListener('DOMContentLoaded', function () {
      * @param {object} data /detect or /tile-info payload.
      * @param {boolean} keepView Keep the shown channel (switching tiles
      *     of one dataset).
+     * @param {boolean} defer Set up the channels and levels but read no
+     *     slab (the page opens a tile later).
      */
-    function applyVolume(data, keepView) {
+    function applyVolume(data, keepView, defer) {
         const shown = keepView ? viewChannel.value : '';
         state.channels = data.channels;
         state.levels = data.levels;
@@ -1037,14 +1043,19 @@ document.addEventListener('DOMContentLoaded', function () {
             viewChannel.selectedIndex = 1;
         }
         const tag = el('bt-tile-tag');
-        tag.style.display = state.mode === 'tiles' ? '' : 'none';
+        tag.style.display = state.mode === 'tiles' && !defer ? '' : 'none';
         tag.textContent = state.mode === 'tiles'
             ? 'tile ' + tileShort(state.tile) : '';
         // The new slider fires 'update' on creation; with the view still
         // marked ready that fetched a slab that refreshView then dropped
         // and fetched again (every tile open read its slab twice).
         state.viewReady = false;
+        state.viewDeferred = !!defer;
         buildSliceSlider();
+        if (defer) {
+            viewerHint.textContent = 'The tile opens when the result is drawn';
+            return;
+        }
         refreshView();
     }
 
@@ -1107,7 +1118,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         box.querySelectorAll('.bt-tile').forEach((node) => {
             const name = node.dataset.tile;
-            const on = name === state.tile;
+            const on = name === state.tile && !state.viewDeferred;
             const marked = state.markedTiles.has(name);
             node.style.outline = on ? '3px solid #2196F3'
                 : (marked ? '2px solid #FF9800' : 'none');
@@ -1127,6 +1138,10 @@ document.addEventListener('DOMContentLoaded', function () {
     function selectTile(name) {
         if (state.mode !== 'tiles' || !name) { return; }
         if (name === state.tile && state.levels.length) {
+            if (state.viewDeferred) {   // detected, never shown: show now
+                state.viewDeferred = false;
+                refreshView();
+            }
             renderMosaic();
             return;
         }
@@ -1138,6 +1153,7 @@ document.addEventListener('DOMContentLoaded', function () {
             .then(({ ok, d }) => {
                 if (!ok) { throw new Error(d.error || 'tile failed'); }
                 state.tile = name;
+                state.viewDeferred = false;
                 applyVolume(d, true);
                 detectStatus.textContent = 'tile ' + tileShort(name) +
                     ' · ' + d.shape_zyx.join(' x ');
@@ -1166,10 +1182,12 @@ document.addEventListener('DOMContentLoaded', function () {
     /**
      * Detect the raw tiles (or a fused volume) at a path and show them.
      * @param {string} path Base path (a result's ``input``).
+     * @param {object} [opts] ``{defer: true}``: in tile mode, read no slab
+     *     until a tile is opened (see seeSpotBleedthroughShowTile).
      * @returns {Promise<void>} Resolves when the volume is shown and, in
      *     tile mode, the tile map image is loaded (never rejects).
      */
-    function detect(path) {
+    function detect(path, opts) {
         const basePath = (path || '').trim();
         if (!basePath) { return Promise.resolve(); }
         detectStatus.textContent = 'Detecting channels…';
@@ -1198,7 +1216,8 @@ document.addEventListener('DOMContentLoaded', function () {
                 state.tiles = tiles ? data.tiles : [];
                 state.tileGrid = tiles ? data.grid : null;
                 state.tile = tiles ? data.tile : '';
-                applyVolume(data, false);
+                applyVolume(data, false,
+                    tiles && !keep && !!(opts || {}).defer);
                 detectStatus.innerHTML = tiles
                     ? data.tiles.length + ' raw tiles (' + data.grid.nx +
                       ' &times; ' + data.grid.ny + ') &middot; ' +
