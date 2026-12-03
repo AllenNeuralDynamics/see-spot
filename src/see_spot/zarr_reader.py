@@ -1,25 +1,21 @@
-"""Read preview planes and analysis blocks from OMEZarr volumes.
+"""Read viewer planes, tile thumbnails and value ranges from OME-Zarr.
 
 Sits on top of :mod:`zarr_store`, which owns the connection and the
-metadata parsing. This module is where the reads that actually move
-image data live, so it is also where the correctness rules that the
-bleed-through analysis depends on are enforced.
+metadata parsing. This module holds the reads that move image data for
+the bleed-through page: the slice viewer (:func:`read_slab`), the tile
+mosaic (:func:`tile_thumbnails`) and the Neuroglancer display range
+(:func:`minmax_around`).
 
-The central rule is that voxel ``(z, y, x)`` must mean **the same
-physical point in every channel**. The analysis pairs one channel's
-value against another's *at one voxel*; if the channels are offset
-relative to each other that pairing is meaningless. It also fails
-misleadingly rather than obviously: a shift decorrelates the fit, which
-shrinks the estimated coupling, so genuine bleed-through is written off
-as tissue structure. Hence :func:`validate_common_grid` and the single
-shared slice box in :func:`extract_block`.
+Voxel ``(z, y, x)`` must mean the same physical point in every channel
+of a volume, so :func:`validate_common_grid` rejects channels that do
+not share one grid.
 """
 
 import logging
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import zarr
@@ -40,8 +36,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "PLANES",
-    "MAX_BLOCK_SIDE",
-    "MAX_TOTAL_BLOCK_BYTES",
     "detect_channels",
     "detect_tiles",
     "tile_channels",
@@ -52,8 +46,6 @@ __all__ = [
     "preview_plane",
     "plane_axes",
     "clamp_box",
-    "extract_block",
-    "extract_region_blocks",
 ]
 
 # Plane name -> (axis held fixed, the two axes displayed as row, col).
@@ -63,8 +55,6 @@ PLANES = {
     "ZX": ("y", ("z", "x")),
 }
 
-MAX_BLOCK_SIDE = 256
-MAX_TOTAL_BLOCK_BYTES = 2 * 1024**3
 # Block reads are latency- and amplification-bound, not CPU-bound, so
 # the pool is sized well past the core count. Measured on a real
 # dataset: 8 workers 35.2 s, 16 -> 25.0 s, 32 -> 21.6 s, 48 -> 19.4 s,
@@ -493,77 +483,6 @@ def clamp_box(
     return tuple(slices)
 
 
-def _check_budget(
-    size_zyx: Sequence[int], n_channels: int, n_regions: int
-) -> None:
-    """Reject a request that would not fit in memory.
-
-    Args:
-        size_zyx: Block extent in voxels.
-        n_channels: Channels per block.
-        n_regions: Number of regions requested.
-
-    Raises:
-        ValueError: If any side exceeds :data:`MAX_BLOCK_SIDE` or the
-            total allocation exceeds :data:`MAX_TOTAL_BLOCK_BYTES`.
-    """
-    for axis, side in zip(SPATIAL_AXES, size_zyx):
-        if int(side) > MAX_BLOCK_SIDE:
-            raise ValueError(
-                f"block {axis} side {side} exceeds the {MAX_BLOCK_SIDE} "
-                "voxel limit"
-            )
-    total = (
-        int(np.prod([int(s) for s in size_zyx]))
-        * int(n_channels)
-        * int(n_regions)
-        * 2
-    )
-    if total > MAX_TOTAL_BLOCK_BYTES:
-        raise ValueError(
-            f"request needs {total / 1024 ** 3:.2f} GB "
-            f"({n_regions} regions x {n_channels} channels); the limit "
-            f"is {MAX_TOTAL_BLOCK_BYTES / 1024 ** 3:.2f} GB. Use fewer "
-            "regions or a smaller block."
-        )
-
-
-def extract_block(
-    channels: Sequence[ChannelInfo],
-    center_zyx: Sequence[int],
-    size_zyx: Sequence[int],
-) -> Tuple[Dict[str, np.ndarray], Tuple[int, int, int]]:
-    """Read one co-located block across every channel.
-
-    The slice box is computed **once** and reused unchanged for all
-    channels. Deriving it per channel would let rounding or clamping
-    differ between them and break the co-location the analysis needs.
-
-    Args:
-        channels: Channels to read; must share a grid.
-        center_zyx: Requested block centre in level-0 voxels.
-        size_zyx: Requested block extent in voxels.
-
-    Returns:
-        A tuple ``(blocks, origin_zyx)`` where ``blocks`` maps channel
-        name to a ``(z, y, x)`` uint16 array and ``origin_zyx`` is the
-        block's first voxel, needed to map back to global coordinates.
-    """
-    _configure_zarr()
-    validate_common_grid(channels)
-    box = clamp_box(center_zyx, size_zyx, channels[0].info.shape_zyx)
-    origin = tuple(int(s.start) for s in box)
-
-    def _read(channel: ChannelInfo) -> Tuple[str, np.ndarray]:
-        """Read the shared box from one channel."""
-        array = zarr_store.open_level(channel.zarr_path, 0)
-        raw = array[_full_index(channel.info.axis_names, box)]
-        return channel.name, np.asarray(raw, dtype=np.uint16)
-
-    results = dict(_executor.map(_read, channels))
-    return results, origin
-
-
 def level_scale_factors(
     info: MultiscaleInfo, level: int
 ) -> Tuple[float, float, float]:
@@ -583,80 +502,6 @@ def level_scale_factors(
     full = info.levels[0].shape_zyx
     here = info.levels[level].shape_zyx
     return tuple(float(full[i]) / float(max(here[i], 1)) for i in range(3))
-
-
-def extract_region_blocks(
-    channels: Sequence[ChannelInfo],
-    regions: Sequence[Sequence[int]],
-    size_zyx: Sequence[int],
-    level: int = 0,
-    on_progress: Optional[Callable[[int, int], None]] = None,
-) -> Tuple[List[Dict[str, np.ndarray]], List[Tuple[int, int, int]]]:
-    """Read one block per region, fanning out over region and channel.
-
-    Args:
-        channels: Channels to read; must share a grid.
-        regions: Requested block centres as **level-0** ``(z, y, x)``
-            triples, so the caller does not have to track the level.
-        size_zyx: Block extent, in voxels **of the chosen level**.
-        level: Pyramid level to read from.
-        on_progress: Called with ``(done, total)`` as each
-            region-channel read lands. This is the slow part of a run,
-            so it is the part worth reporting.
-
-    Returns:
-        A tuple ``(blocks, origins)`` with one entry per region, in the
-        order the regions were given. Origins are in level-0 voxels so
-        they stay comparable across levels.
-
-    Raises:
-        ValueError: If no regions are given or the request is too large.
-    """
-    if not regions:
-        raise ValueError("at least one region is required")
-    _configure_zarr()
-    validate_common_grid(channels)
-    _check_budget(size_zyx, len(channels), len(regions))
-
-    info = channels[0].info
-    level = max(0, min(int(level), len(info.levels) - 1))
-    factors = level_scale_factors(info, level)
-    shape = info.levels[level].shape_zyx
-
-    centres = [
-        [int(round(float(c[i]) / factors[i])) for i in range(3)]
-        for c in regions
-    ]
-    boxes = [clamp_box(centre, size_zyx, shape) for centre in centres]
-
-    def _read(task: Tuple[int, ChannelInfo]) -> Tuple[int, str, np.ndarray]:
-        """Read one (region, channel) pair."""
-        region_index, channel = task
-        array = zarr_store.open_level(channel.zarr_path, level)
-        box = boxes[region_index]
-        raw = array[_full_index(channel.info.axis_names, box)]
-        return region_index, channel.name, np.asarray(raw, dtype=np.uint16)
-
-    tasks = [
-        (index, channel)
-        for index in range(len(regions))
-        for channel in channels
-    ]
-    blocks: List[Dict[str, np.ndarray]] = [{} for _ in regions]
-    done = 0
-    for region_index, name, data in _executor.map(_read, tasks):
-        blocks[region_index][name] = data
-        done += 1
-        if on_progress is not None:
-            on_progress(done, len(tasks))
-
-    # Report origins in level-0 voxels so a clicked point, a
-    # Neuroglancer link and a block read at any level all agree.
-    origins = [
-        tuple(int(round(box[i].start * factors[i])) for i in range(3))
-        for box in boxes
-    ]
-    return blocks, origins
 
 
 def _plane_from_chunks(
@@ -797,24 +642,3 @@ def minmax_around(
         return path, (float(data.min()), float(data.max()))
 
     return dict(_executor.map(_one, list(zarr_paths)))
-
-
-def estimate_chunk_reads(info: MultiscaleInfo, size_zyx: Sequence[int]) -> int:
-    """Estimate how many chunks one block touches, worst case.
-
-    Drives the size hint in the UI: an unaligned block spans one extra
-    chunk per axis, and the cost grows as the cube of that.
-
-    Args:
-        info: Multiscale metadata supplying the chunk shape.
-        size_zyx: Block extent in voxels.
-
-    Returns:
-        Worst-case chunk count for a single channel.
-    """
-    total = 1
-    for size, chunk in zip(size_zyx, info.chunks_zyx):
-        if chunk <= 0:
-            continue
-        total *= int(math.ceil(int(size) / int(chunk))) + 1
-    return total

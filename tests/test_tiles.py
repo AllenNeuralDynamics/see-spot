@@ -4,14 +4,12 @@ S3 listings and zarr metadata reads are replaced by mocks; the region
 reader returns in-memory blocks.
 """
 
-import time
 import unittest
 from unittest import mock
 
 import numpy as np
 from fastapi.testclient import TestClient
 
-from see_spot import pipeline_view as pv
 from see_spot import zarr_reader as zr
 from see_spot import zarr_store as zs
 from see_spot.app import app
@@ -202,124 +200,6 @@ class TestDetectEndpoint(unittest.TestCase):
         ):
             r = self.client.get(api, params={"base_path": BASE, "tile": T1})
         self.assertEqual(r.status_code, 502)
-
-
-class TestTileSampling(unittest.TestCase):
-    """Regions picked on raw tiles."""
-
-    def setUp(self):
-        """Mock the tile channels and the region reader."""
-        self.calls = []
-        rng = np.random.default_rng(0)
-
-        def channels(base, tile):
-            """Two channels per tile; tile name in the URI."""
-            return [
-                zr.ChannelInfo(
-                    name=c, zarr_path=f"{base}/{tile}_ch_{c}", info=info()
-                )
-                for c in ("561", "488")
-            ]
-
-        def extract(wanted, regions, size, level, on_progress):
-            """Random blocks; the origin encodes the region centre."""
-            self.calls.append((wanted[0].zarr_path, regions))
-            n = len(regions) * len(wanted)
-            on_progress(n, n)
-            blocks = [
-                {
-                    c.name: rng.gamma(2, 50, size).astype(np.uint16)
-                    for c in wanted
-                }
-                for _ in regions
-            ]
-            return blocks, [tuple(r) for r in regions]
-
-        for p in (
-            mock.patch.object(pv.zarr_reader, "tile_channels", channels),
-            mock.patch.object(
-                pv.zarr_reader, "extract_region_blocks", side_effect=extract
-            ),
-            mock.patch.object(
-                pv.zarr_reader,
-                "level_scale_factors",
-                return_value=(2.0, 2.0, 2.0),
-            ),
-        ):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def test_grouped_by_tile_in_order(self):
-        """One read per tile; blocks keep the request order and tile."""
-        regions = [
-            {"tile": T1, "center": [10, 20, 30]},
-            {"tile": T0, "center": [1, 2, 3]},
-            {"tile": T1, "center": [40, 50, 60]},
-        ]
-        seen = []
-        res = pv.sample_regions(
-            BASE,
-            ["488", "561"],
-            regions,
-            [8, 8, 8],
-            level=1,
-            cap=14,
-            progress=lambda *a: seen.append(a),
-            mode="tiles",
-        )
-        self.assertEqual(len(self.calls), 2)
-        self.assertTrue(self.calls[0][0].startswith(f"{BASE}/{T1}"))
-        self.assertEqual(self.calls[0][1], [[10, 20, 30], [40, 50, 60]])
-        self.assertEqual(seen[-1], ("reading blocks", 6, 6))
-        self.assertEqual([b["tile"] for b in res["blocks"]], [T1, T0, T1])
-        self.assertEqual(
-            [b["origin_l0"] for b in res["blocks"]],
-            [[10, 20, 30], [1, 2, 3], [40, 50, 60]],
-        )
-        self.assertEqual(
-            res["blocks"][1]["zarr"]["488"], f"{BASE}/{T0}_ch_488"
-        )
-        self.assertEqual((res["mode"], res["level"]), ("tiles", 1))
-        self.assertEqual(res["n"], 3 * 14)
-        self.assertIn("r_561", res["columns"])
-        self.assertIn("bin", res["columns"])
-
-    def test_missing_channel(self):
-        """A channel the tile lacks is an error naming the tile."""
-        with self.assertRaisesRegex(ValueError, T0):
-            pv.sample_regions(
-                BASE,
-                ["488", "638"],
-                [{"tile": T0, "center": [0, 0, 0]}],
-                [8, 8, 8],
-                mode="tiles",
-            )
-
-    def test_endpoint(self):
-        """POST /sample in tile mode; malformed regions are a 400."""
-        client = TestClient(app)
-        api = "/api/bleedthrough"
-        body = {
-            "base_path": BASE,
-            "mode": "tiles",
-            "channels": ["488", "561"],
-            "regions": [[1, 2, 3]],
-        }
-        self.assertEqual(
-            client.post(api + "/pipeline/sample", json=body).status_code, 400
-        )
-        body["regions"] = [{"tile": T0, "center": [4, 5, 6]}]
-        body["block_size"] = 8
-        body["cap"] = 7
-        job = client.post(api + "/pipeline/sample", json=body).json()["job_id"]
-        for _ in range(200):
-            st = client.get(api + "/run-status", params={"job_id": job})
-            if st.json().get("state") == "done":
-                break
-            time.sleep(0.02)
-        res = st.json()["result"]
-        self.assertEqual(res["blocks"][0]["tile"], T0)
-        self.assertEqual(res["n"], 7)
 
 
 if __name__ == "__main__":

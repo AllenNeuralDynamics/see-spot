@@ -1308,30 +1308,6 @@ async def bleedthrough_page(request: Request):
     )
 
 
-@app.get("/api/bleedthrough/dataset-paths")
-async def bleedthrough_dataset_paths():
-    """Suggest OMEZarr dataset roots from datasets cached locally.
-
-    Populates the dropdown beside the free-text path field so the long
-    HCR_... prefixes do not have to be typed by hand. Suggests the
-    dataset root rather than a fused subdirectory, because channel
-    detection descends into whichever layout the dataset uses.
-    """
-    cache_path = S3_CACHE_BASE / S3_BUCKET
-    suggestions = []
-    if cache_path.exists():
-        for entry in sorted(cache_path.iterdir()):
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            suggestions.append(
-                {
-                    "dataset": entry.name,
-                    "base_path": f"s3://{S3_BUCKET}/{entry.name}",
-                }
-            )
-    return {"datasets": suggestions, "bucket": S3_BUCKET}
-
-
 if __name__ == '__main__':
     # Get host and port from environment or config
     host = os.getenv('SEESPOT_HOST') or config.get('server', {}).get('host', '0.0.0.0')

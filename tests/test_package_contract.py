@@ -55,7 +55,6 @@ class TestPackageContract(unittest.TestCase):
         self.assertEqual(res["dataset"], "synth")
         self.assertEqual(list(res["methods"]), ["lean"])
         self.assertTrue(res["has_points"])
-        self.assertEqual(res["zones"], {"lean": "zones_lean.parquet"})
         for k in ("level", "block", "input", "channels"):
             self.assertIn(k, res["config"])
         self.assertIsInstance(res["comparison"], dict)
@@ -96,17 +95,8 @@ class TestPackageContract(unittest.TestCase):
         ids = {b["block_id"] for b in self.man["blocks"]}
         self.assertLessEqual(set(cols["block"]), ids)
 
-    def test_zones(self):
-        """Sampled zones with arms and a support index per dye."""
-        z = pv.load_zones(ROOT, "lean")
-        self.assertGreater(z["n"], 0)
-        for c in self.man["channels"]:
-            self.assertEqual(len(z["columns"][f"a_{c}"]), z["n"])
-        n = len(self.man["channels"])
-        self.assertTrue(all(-1 <= s < n for s in z["columns"]["support"]))
-
     def test_endpoints(self):
-        """The page's three requests succeed on the package output."""
+        """The page's two requests succeed on the package output."""
         client = TestClient(app)
         api = "/api/bleedthrough/pipeline"
         r = client.get(api, params={"path": ROOT})
@@ -114,8 +104,6 @@ class TestPackageContract(unittest.TestCase):
         self.assertEqual(r.json()["dataset"], "synth")
         r = client.get(api + "/points", params={"path": ROOT})
         self.assertEqual(r.json()["n"], self.man["n_points"])
-        r = client.get(api + "/zones", params={"path": ROOT, "method": "lean"})
-        self.assertEqual(r.status_code, 200)
 
 
 if __name__ == "__main__":
