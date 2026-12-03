@@ -53,6 +53,13 @@ CHANNEL_RE = re.compile(r"(?:channel|ch)[_-]?(\d{3,4})", re.IGNORECASE)
 # order when the given path holds no channels itself.
 FUSED_SUBDIRS = ("fusion", "image_tile_fusing/fused")
 
+# One raw acquisition tile of one channel, e.g.
+# "Tile_X_0004_Y_0005_Z_0000_ch_488.ome.zarr" (groups: tile, x, y, z, ch).
+TILE_RE = re.compile(
+    r"^(Tile_X_(\d+)_Y_(\d+)_Z_(\d+))_ch_(\d{3,4})\.ome\.zarr$",
+    re.IGNORECASE,
+)
+
 
 class ZarrMetadataError(RuntimeError):
     """Raised when OMEZarr metadata is missing, malformed or unsupported.
@@ -377,6 +384,10 @@ class ZarrStoreClient:
         """
         found: List[Tuple[str, str]] = []
         for entry in s3_handler.list_prefixes(base_key, bucket_name=bucket):
+            if TILE_RE.match(entry):
+                # A raw tile is one tile of a channel, not a channel of
+                # a fused volume: see list_tile_zarrs.
+                continue
             match = CHANNEL_RE.search(entry)
             # The name must identify a channel. A dataset root can hold
             # unrelated groups -- corrected.ome.zarr is a per-tile
@@ -442,6 +453,33 @@ class ZarrStoreClient:
 
         found.sort(key=_order)
         return found
+
+    def list_tile_zarrs(self, base_path: str) -> Dict[str, Dict[str, object]]:
+        """List the raw acquisition tiles under a prefix.
+
+        Args:
+            base_path: ``s3://`` URI of the folder that holds
+                ``Tile_X_…_Y_…_Z_…_ch_<ch>.ome.zarr`` groups.
+
+        Returns:
+            Tile name -> ``{"x", "y", "z"`` (grid indices from the name)
+            ``, "channels": {channel: s3 uri}}``, for every tile found
+            (complete or not), sorted by name.
+        """
+        bucket, key = parse_s3_uri(base_path)
+        base_key = key.rstrip("/")
+        tiles: Dict[str, Dict[str, object]] = {}
+        for entry in s3_handler.list_prefixes(base_key, bucket_name=bucket):
+            match = TILE_RE.match(entry)
+            if not match:
+                continue
+            name, x, y, z, ch = match.groups()
+            rec = tiles.setdefault(
+                name,
+                {"x": int(x), "y": int(y), "z": int(z), "channels": {}},
+            )
+            rec["channels"][ch] = f"s3://{bucket}/{base_key}/{entry}"
+        return dict(sorted(tiles.items()))
 
 
 def _scale_of(

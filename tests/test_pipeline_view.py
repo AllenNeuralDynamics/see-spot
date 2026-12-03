@@ -69,27 +69,52 @@ def write_output(root, dataset="ds", methods=("lean",), schema=None):
 class TestRule(unittest.TestCase):
     """The point rule matches the package's rule."""
 
+    def test_rank_is_exact_percentile(self):
+        """rank >= k exactly where the value is above percentile(k/10)."""
+        rng = np.random.default_rng(2)
+        flat = rng.gamma(2.0, 50.0, (2, 5000)).astype(np.float32)
+        flat[1, :300] = 7.0  # ties
+        rank = pv.rank_tenths(flat)
+        for c in range(2):
+            for k in (1, 500, 950, 999, 1000):
+                thr = np.percentile(flat[c], k / 10)
+                np.testing.assert_array_equal(rank[c] >= k, flat[c] > thr)
+
     def test_sample_block_rule(self):
-        """Bitmask = p95 per channel, values = raw - median, cap, seed."""
+        """Strata by max rank, true counts, p95 bits, raw - median, seed."""
         rng = np.random.default_rng(1)
         arr = rng.gamma(2.0, 50.0, (3, 16, 16, 16)).astype(np.float32)
         block = {c: arr[k] for k, c in enumerate(CH)}
-        s = pv.sample_block(block, CH, cap=10**6)
         flat = arr.reshape(3, -1)
+        rank = pv.rank_tenths(flat)
+        top = rank.max(0)
+        edges = list(pv.BIN_EDGES) + [10**6]
+        counts = [
+            int(((top >= lo) & (top < hi)).sum())
+            for lo, hi in zip(edges[:-1], edges[1:])
+        ]
+        full = pv.sample_block(block, CH, cap=10**6)
+        self.assertEqual(full["counts"], counts)
+        self.assertEqual(full["sampled"], counts)
+        np.testing.assert_array_equal(np.sort(full["idx"]), np.arange(4096))
         thr = np.percentile(flat, 95, axis=1)
-        want = np.flatnonzero((flat > thr[:, None]).any(0))
-        np.testing.assert_array_equal(s["idx"], want)
         for c in range(3):
-            bit = (s["bright"] >> c) & 1
-            exp = (flat[c, want] > thr[c]).astype(np.uint8)
+            bit = (full["bright"] >> c) & 1
+            exp = (flat[c, full["idx"]] > thr[c]).astype(np.uint8)
             np.testing.assert_array_equal(bit, exp)
             np.testing.assert_allclose(
-                s["v"][c], flat[c, want] - np.median(flat[c]), atol=1e-4
+                full["v"][c],
+                flat[c, full["idx"]] - np.median(flat[c]),
+                atol=1e-4,
             )
-        small = pv.sample_block(block, CH, cap=50, seed=3)
-        self.assertEqual(small["idx"].size, 50)
-        self.assertTrue(set(small["idx"]) <= set(want))
-        again = pv.sample_block(block, CH, cap=50, seed=3)
+        np.testing.assert_array_equal(full["rank"], rank[:, full["idx"]])
+        small = pv.sample_block(block, CH, cap=70, seed=3)
+        self.assertEqual(small["sampled"], [min(10, n) for n in counts])
+        self.assertEqual(small["counts"], counts)
+        np.testing.assert_array_equal(
+            small["bin"], np.repeat(np.arange(7), small["sampled"])
+        )
+        again = pv.sample_block(block, CH, cap=70, seed=3)
         np.testing.assert_array_equal(small["idx"], again["idx"])
         with self.assertRaises(ValueError):
             pv.sample_block(
@@ -118,7 +143,7 @@ class TestOutputFolder(unittest.TestCase):
             self.assertEqual(pv.resolve_root(p), self.out)
         with self.assertRaisesRegex(ValueError, "required"):
             pv.resolve_root("  ")
-        with self.assertRaisesRegex(ValueError, "viewer-export"):
+        with self.assertRaisesRegex(ValueError, "no unmixing.json"):
             pv.resolve_root(os.path.join(self.root, "nothing"))
         write_output(self.root, dataset="ds2")
         with self.assertRaisesRegex(ValueError, "several"):
@@ -173,6 +198,111 @@ class TestOutputFolder(unittest.TestCase):
         self.assertEqual(res["comparison"], {"dataset": "ds"})
         self.assertEqual(res["qc"], {"lean": None})
         self.assertEqual(res["files"], {"coverage": "selection/coverage.png"})
+
+    def test_matrix_only_forms(self):
+        """A result file, its folder, or an output without viewer/."""
+        lean = os.path.join(self.out, "lean")
+        js = os.path.join(lean, "unmixing.json")
+        self.assertEqual(pv.locate(js), (self.out, "lean"))
+        self.assertEqual(pv.locate(lean + "/"), (self.out, "lean"))
+        self.assertEqual(pv.locate(self.out), (self.out, None))
+        self.assertEqual(pv.find_outputs(js), [js])
+        os.rename(
+            os.path.join(self.out, "viewer"),
+            os.path.join(self.root, "viewer_aside"),
+        )
+        self.assertEqual(pv.find_outputs(self.root), [self.out])
+        res = pv.load_result(js)
+        self.assertIsNone(res["manifest"])
+        self.assertFalse(res["has_points"])
+        self.assertEqual(res["zones"], {})
+        self.assertEqual(list(res["methods"]), ["lean"])
+        self.assertEqual(res["files"], {"coverage": "selection/coverage.png"})
+        self.assertIsNone(res["config"])
+        with self.assertRaisesRegex(FileNotFoundError, "no viewer export"):
+            pv.load_points(self.out)
+        client = TestClient(app)
+        api = "/api/bleedthrough/pipeline"
+        r = client.get(api + "/points", params={"path": js})
+        self.assertEqual(r.status_code, 404)
+        r = client.get(api + "/datasets", params={"path": js}).json()
+        self.assertEqual(r["outputs"], [{"dataset": "ds (lean)", "root": js}])
+        big = os.path.join(self.root, "big")
+        os.makedirs(big)
+        for k in range(pv._MAX_SCAN + 1):
+            os.makedirs(os.path.join(big, f"d{k}"))
+        self.assertFalse(pv._is_output(big))
+        self.assertFalse(pv._is_output(js))
+
+    def test_read_config(self):
+        """Block geometry from config.yaml; other keys are dropped."""
+        with open(os.path.join(self.out, "config.yaml"), "w") as fh:
+            fh.write(
+                "name: ds\ninput: s3://b/raw\nlevel: 1\nblock: 256\n"
+                "seed: 3\n"
+            )
+        cfg = pv.load_result(self.out)["config"]
+        self.assertEqual(
+            cfg,
+            {"name": "ds", "input": "s3://b/raw", "level": 1, "block": 256},
+        )
+        with open(os.path.join(self.out, "config.yaml"), "w") as fh:
+            fh.write("")
+        self.assertEqual(pv.read_config(self.out), {})
+
+    def test_zones(self):
+        """Zones of a method from the manifest; cache; missing -> error."""
+        frame = pl.DataFrame(
+            {
+                "block": np.array([0, 1], np.int32),
+                "z": np.array([4, 5], np.int32),
+                "y": np.array([6, 7], np.int32),
+                "x": np.array([8, 9], np.int32),
+                "support": np.array([1, -1], np.int8),
+                "sampled": np.array([1, 0], np.uint8),
+                "a_488": np.array([0.5, 1.23456], np.float32),
+                "a_561": np.array([10.0, 2.0], np.float32),
+                "a_594": np.array([0.0, 0.1], np.float32),
+            }
+        )
+        frame.write_parquet(
+            os.path.join(self.out, "viewer", "zones_lean.parquet")
+        )
+        mp = os.path.join(self.out, "viewer", "manifest.json")
+        with open(mp) as fh:
+            man = json.load(fh)
+        man["zones"] = {"lean": "zones_lean.parquet", "other": "x.parquet"}
+        with open(mp, "w") as fh:
+            json.dump(man, fh)
+        self.assertEqual(
+            pv.load_result(self.out)["zones"], {"lean": "zones_lean.parquet"}
+        )
+        pv._zones_cache.clear()
+        z = pv.load_zones(self.out, "lean")
+        self.assertEqual(z["n"], 2)
+        self.assertEqual(z["columns"]["support"], [1, -1])
+        self.assertEqual(z["columns"]["a_488"], [0.5, 1.235])
+        self.assertIs(pv.load_zones(self.out, "lean"), z)
+        with self.assertRaisesRegex(FileNotFoundError, "no zones"):
+            pv.load_zones(self.out, "rspa")
+        client = TestClient(app)
+        api = "/api/bleedthrough/pipeline/zones"
+        r = client.get(api, params={"path": self.out, "method": "lean"})
+        self.assertEqual(r.json()["n"], 2)
+        r = client.get(api, params={"path": self.out, "method": "rspa"})
+        self.assertEqual(r.status_code, 404)
+        r = client.get(api, params={"path": "  ", "method": "lean"})
+        self.assertEqual(r.status_code, 422)
+        for k in range(pv._ZONES_LIMIT + 1):
+            frame.write_parquet(
+                os.path.join(self.out, "viewer", f"z{k}.parquet")
+            )
+            man["zones"][f"m{k}"] = f"z{k}.parquet"
+        with open(mp, "w") as fh:
+            json.dump(man, fh)
+        for k in range(pv._ZONES_LIMIT + 1):
+            pv.load_zones(self.out, f"m{k}")
+        self.assertEqual(len(pv._zones_cache), pv._ZONES_LIMIT)
 
     def test_bad_schemas(self):
         """A foreign manifest or no valid result is an error."""
@@ -263,7 +393,8 @@ class TestEndpoints(unittest.TestCase):
 
         def extract(wanted, regions, size, level, on_progress):
             """Two regions of random blocks; origins in level 0."""
-            on_progress(1, 1)
+            n = len(regions) * len(wanted)
+            on_progress(n, n)
             blocks = [
                 {
                     c.name: rng.gamma(2, 50, size).astype(np.uint16)
@@ -303,8 +434,12 @@ class TestEndpoints(unittest.TestCase):
             cap=20,
             progress=lambda *a: seen.append(a),
         )
-        self.assertEqual(seen, [("reading blocks", 1, 1)])
-        self.assertEqual(res["n"], 40)
+        self.assertEqual(seen, [("reading blocks", 6, 6)])
+        self.assertEqual(
+            res["n"], sum(sum(b["bins"]["sampled"]) for b in res["blocks"])
+        )
+        self.assertEqual(res["blocks"][0]["bins"]["edges"], list(pv.BIN_EDGES))
+        self.assertNotIn("tile", res["blocks"][0])
         self.assertEqual(res["level"], 1)
         cols = res["columns"]
         second = [i for i, b in enumerate(cols["block"]) if b == 1]
@@ -342,7 +477,7 @@ class TestEndpoints(unittest.TestCase):
             if st.json().get("state") == "done":
                 break
             time.sleep(0.02)
-        self.assertEqual(st.json()["result"]["n"], 10)
+        self.assertEqual(st.json()["result"]["n"], 7)  # 10 // 7 per bin
         r = self.client.post(
             api + "/pipeline/sample",
             json={

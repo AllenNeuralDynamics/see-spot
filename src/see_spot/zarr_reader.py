@@ -40,6 +40,8 @@ __all__ = [
     "MAX_BLOCK_SIDE",
     "MAX_TOTAL_BLOCK_BYTES",
     "detect_channels",
+    "detect_tiles",
+    "tile_channels",
     "validate_common_grid",
     "choose_preview_level",
     "preview_plane",
@@ -111,6 +113,107 @@ def detect_channels(base_path: str) -> List[ChannelInfo]:
     for name, zarr_path in pairs:
         info = zarr_store.read_multiscale_metadata(zarr_path)
         channels.append(ChannelInfo(name=name, zarr_path=zarr_path, info=info))
+    return channels
+
+
+_tiles_cache: Dict[str, Dict[str, dict]] = {}
+_tiles_lock = threading.Lock()
+
+
+def _tile_listing(base_path: str) -> Dict[str, dict]:
+    """Tile listing of a raw-tile folder, cached per path.
+
+    Args:
+        base_path: ``s3://`` URI of the folder holding the tile zarrs.
+
+    Returns:
+        See :meth:`ZarrStoreClient.list_tile_zarrs`.
+    """
+    key = base_path.rstrip("/")
+    with _tiles_lock:
+        hit = _tiles_cache.get(key)
+    if hit is None:
+        hit = zarr_store.list_tile_zarrs(key)
+        with _tiles_lock:
+            _tiles_cache[key] = hit
+    return hit
+
+
+def detect_tiles(base_path: str) -> Dict[str, object]:
+    """Find the raw acquisition tiles of a dataset.
+
+    Raw tiles are not registered to each other or across channels; the
+    grid position comes from the ``Tile_X_…_Y_…`` index in the name
+    (their zarr translation is 0).
+
+    Args:
+        base_path: ``s3://`` URI of the folder holding
+            ``Tile_X_…_ch_<ch>.ome.zarr`` groups.
+
+    Returns:
+        ``tiles`` (list of ``{name, x, y, z, channels {ch: uri}}``, only
+        tiles that have every channel), ``channels`` (names, by
+        wavelength), ``incomplete`` (names of tiles missing a channel)
+        and ``grid`` (``{"nx", "ny", "nz"}``); empty ``tiles`` when the
+        folder holds none.
+    """
+    found = _tile_listing(base_path)
+    names = sorted(
+        {c for rec in found.values() for c in rec["channels"]},
+        key=lambda c: (0, int(c)) if c.isdigit() else (1, c),
+    )
+    tiles, incomplete = [], []
+    for name, rec in found.items():
+        if set(rec["channels"]) != set(names):
+            incomplete.append(name)
+            continue
+        tiles.append({"name": name, **rec})
+    if incomplete:
+        logger.warning(
+            "%d tiles miss a channel and are skipped: %s",
+            len(incomplete),
+            ", ".join(incomplete[:5]),
+        )
+    grid = {
+        ax: (max(t[ax] for t in tiles) + 1) if tiles else 0
+        for ax in ("x", "y", "z")
+    }
+    return {
+        "tiles": tiles,
+        "channels": names,
+        "incomplete": incomplete,
+        "grid": {"nx": grid["x"], "ny": grid["y"], "nz": grid["z"]},
+    }
+
+
+def tile_channels(base_path: str, tile: str) -> List[ChannelInfo]:
+    """The channels of one raw tile, with their metadata.
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        tile: Tile name, e.g. ``"Tile_X_0004_Y_0005_Z_0000"``.
+
+    Returns:
+        One :class:`ChannelInfo` per channel, ordered by wavelength,
+        on a common grid.
+
+    Raises:
+        ZarrMetadataError: If the tile is unknown or misses a channel, or
+            its channels are not on one grid.
+    """
+    info = detect_tiles(base_path)
+    rec = next((t for t in info["tiles"] if t["name"] == tile), None)
+    if rec is None:
+        raise ZarrMetadataError(f"no complete tile {tile!r} under {base_path}")
+    channels = [
+        ChannelInfo(
+            name=c,
+            zarr_path=rec["channels"][c],
+            info=zarr_store.read_multiscale_metadata(rec["channels"][c]),
+        )
+        for c in info["channels"]
+    ]
+    validate_common_grid(channels)
     return channels
 
 

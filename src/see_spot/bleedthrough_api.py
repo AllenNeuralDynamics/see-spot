@@ -760,33 +760,17 @@ def _run_analysis(
     }
 
 
-@router.post("/detect")
-async def detect(payload: Dict[str, Any]):
-    """Enumerate channels and grid metadata for a fused directory.
+def _volume_payload(base_path: str, channels) -> Dict[str, Any]:
+    """Channel list and pyramid of one volume (fused, or one raw tile).
 
     Args:
-        payload: JSON body carrying ``base_path``.
+        base_path: Path the user gave.
+        channels: Channel infos on one grid.
 
     Returns:
-        Channel list, shared voxel size and pyramid shapes.
+        ``base_path``, ``channels`` (name, zarr path, shape), the shared
+        shape, voxel size, chunks and per-level shapes.
     """
-    base_path = (payload or {}).get("base_path", "").strip()
-    if not base_path:
-        return JSONResponse(
-            status_code=400, content={"error": "base_path is required"}
-        )
-    try:
-        channels = await run_in_threadpool(
-            zarr_reader.detect_channels, base_path
-        )
-        await run_in_threadpool(zarr_reader.validate_common_grid, channels)
-    except ZarrMetadataError as err:
-        logger.warning("detect failed for %s: %s", base_path, err)
-        return JSONResponse(status_code=422, content={"error": str(err)})
-    except Exception as err:
-        logger.error("detect failed for %s: %s", base_path, err)
-        return JSONResponse(status_code=502, content={"error": str(err)})
-
     first = channels[0].info
     return {
         "base_path": base_path,
@@ -812,6 +796,87 @@ async def detect(payload: Dict[str, Any]):
             for index, level in enumerate(first.levels)
         ],
     }
+
+
+def _detect(base_path: str) -> Dict[str, Any]:
+    """Detect a raw-tile folder first, then a fused volume.
+
+    Args:
+        base_path: ``s3://`` URI typed by the user.
+
+    Returns:
+        The fused payload with ``mode: "fused"``, or, for raw tiles, the
+        payload of the first tile with ``mode: "tiles"``, ``tile``,
+        ``tiles``, ``grid`` and ``incomplete``.
+    """
+    tiles = zarr_reader.detect_tiles(base_path)
+    if tiles["tiles"]:
+        first = tiles["tiles"][0]["name"]
+        channels = zarr_reader.tile_channels(base_path, first)
+        out = _volume_payload(base_path, channels)
+        out.update(
+            mode="tiles",
+            tile=first,
+            tiles=tiles["tiles"],
+            grid=tiles["grid"],
+            incomplete=tiles["incomplete"],
+        )
+        return out
+    channels = zarr_reader.detect_channels(base_path)
+    zarr_reader.validate_common_grid(channels)
+    out = _volume_payload(base_path, channels)
+    out["mode"] = "fused"
+    return out
+
+
+@router.post("/detect")
+async def detect(payload: Dict[str, Any]):
+    """Enumerate channels and grid metadata for a fused directory or raw tiles.
+
+    Args:
+        payload: JSON body carrying ``base_path``.
+
+    Returns:
+        See :func:`_detect`.
+    """
+    base_path = (payload or {}).get("base_path", "").strip()
+    if not base_path:
+        return JSONResponse(
+            status_code=400, content={"error": "base_path is required"}
+        )
+    try:
+        return await run_in_threadpool(_detect, base_path)
+    except ZarrMetadataError as err:
+        logger.warning("detect failed for %s: %s", base_path, err)
+        return JSONResponse(status_code=422, content={"error": str(err)})
+    except Exception as err:
+        logger.error("detect failed for %s: %s", base_path, err)
+        return JSONResponse(status_code=502, content={"error": str(err)})
+
+
+@router.get("/tile-info")
+async def tile_info(base_path: str = Query(...), tile: str = Query(...)):
+    """Channels and pyramid of one raw tile (see :func:`_volume_payload`).
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        tile: Tile name.
+
+    Returns:
+        The payload with ``mode: "tiles"`` and ``tile``, or an error.
+    """
+    try:
+        channels = await run_in_threadpool(
+            zarr_reader.tile_channels, base_path, tile
+        )
+    except ZarrMetadataError as err:
+        return JSONResponse(status_code=422, content={"error": str(err)})
+    except Exception as err:
+        logger.error("tile-info failed for %s %s: %s", base_path, tile, err)
+        return JSONResponse(status_code=502, content={"error": str(err)})
+    out = _volume_payload(base_path, channels)
+    out.update(mode="tiles", tile=tile)
+    return out
 
 
 @router.get("/plane")
