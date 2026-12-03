@@ -254,15 +254,15 @@ class TestOutputFolder(unittest.TestCase):
         """Zones of a method from the manifest; cache; missing -> error."""
         frame = pl.DataFrame(
             {
-                "block": np.array([0, 1], np.int32),
-                "z": np.array([4, 5], np.int32),
-                "y": np.array([6, 7], np.int32),
-                "x": np.array([8, 9], np.int32),
-                "support": np.array([1, -1], np.int8),
-                "sampled": np.array([1, 0], np.uint8),
-                "a_488": np.array([0.5, 1.23456], np.float32),
-                "a_561": np.array([10.0, 2.0], np.float32),
-                "a_594": np.array([0.0, 0.1], np.float32),
+                "block": np.array([0, 1, 1], np.int32),
+                "z": np.array([4, 5, 6], np.int32),
+                "y": np.array([6, 7, 8], np.int32),
+                "x": np.array([8, 9, 10], np.int32),
+                "support": np.array([1, -1, -1], np.int8),
+                "sampled": np.array([1, 1, 0], np.uint8),
+                "a_488": np.array([0.5, 1.23456, 7.0], np.float32),
+                "a_561": np.array([10.0, 2.0, 7.0], np.float32),
+                "a_594": np.array([0.0, 0.1, 7.0], np.float32),
             }
         )
         frame.write_parquet(

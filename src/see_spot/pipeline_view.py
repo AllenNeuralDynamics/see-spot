@@ -567,7 +567,10 @@ _zones_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
 
 def load_zones(root: str, method: str) -> Dict[str, Any]:
-    """The rank-1 zones a method pooled, with its support (viewer export).
+    """The rank-1 zones a method sampled, with its support (viewer export).
+
+    Only the zones in the estimator's sample are returned: the support is
+    drawn from them, and the full pool can hold ~10^6 zones.
 
     Args:
         root: Output folder.
@@ -597,6 +600,7 @@ def load_zones(root: str, method: str) -> Dict[str, Any]:
         return hit
     with fs.open(p, "rb") as fh:
         frame = pl.read_parquet(fh)
+    frame = frame.filter(pl.col("sampled").cast(pl.Int64) == 1)
     names = list(man["channels"])
     cols = {
         k: frame[k].cast(pl.Int64).to_list()
