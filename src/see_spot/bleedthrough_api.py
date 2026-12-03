@@ -16,12 +16,13 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
 from see_spot import ng_utils, zarr_reader
+from see_spot.compress import accepts_gzip, encoded_response, gzip_bytes
 from see_spot.zarr_store import ZarrMetadataError
 
 logger = logging.getLogger(__name__)
@@ -317,6 +318,7 @@ async def tile_thumbs(base_path: str = Query(...), channel: str = Query(...)):
 
 @router.get("/slab")
 async def slab(
+    request: Request,
     zarr_path: str = Query(...),
     plane: str = Query("XY"),
     start: int = Query(0),
@@ -334,6 +336,8 @@ async def slab(
     plane costs. After this lands, scrubbing and contrast are local.
 
     Args:
+        request: The request (gzip when the client accepts it; raw
+            uint16 planes compress about 3x).
         zarr_path: ``s3://`` URI of the channel's zarr group.
         plane: ``XY``, ``ZY`` or ``ZX``.
         start: First index along the fixed axis, in level voxels.
@@ -378,10 +382,14 @@ async def slab(
         return JSONResponse(status_code=502, content={"error": str(err)})
 
     body = np.ascontiguousarray(data, dtype="<u2").tobytes()
-    return Response(
-        content=body,
-        media_type="application/octet-stream",
-        headers={
+    zipped = accepts_gzip(request)
+    if zipped:
+        body = await run_in_threadpool(gzip_bytes, body)
+    return encoded_response(
+        body,
+        zipped,
+        "application/octet-stream",
+        {
             # Immutable for a given URL, so re-visiting a slab during a
             # session never touches the network again.
             "Cache-Control": "public, max-age=3600",

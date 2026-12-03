@@ -34,9 +34,11 @@ import fsspec
 import numpy as np
 import polars as pl
 import yaml
-from fastapi import APIRouter, Query
-from fastapi.responses import JSONResponse, Response
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+
+from see_spot.compress import accepts_gzip, encoded_response, gzip_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -374,10 +376,11 @@ _points_lock = Lock()
 
 
 def _points_entry(root: str) -> Dict[str, Any]:
-    """Cache entry ``{"data", "body"}`` of an output folder's points.
+    """Cache entry ``{"data", "body", "gzip"}`` of an output's points.
 
     Keyed by file version (size + modification tag), so a re-export is
-    picked up. ``body`` is the JSON bytes, built on first use.
+    picked up. ``body`` is the JSON bytes and ``gzip`` their gzip, each
+    built on first use.
 
     Args:
         root: Output folder (see :func:`resolve_root`).
@@ -412,6 +415,7 @@ def _points_entry(root: str) -> Dict[str, Any]:
             "columns": _columns(table, names),
         },
         "body": None,
+        "gzip": None,
     }
     with _points_lock:
         _points_cache[key] = entry
@@ -450,6 +454,24 @@ def points_body(root: str) -> bytes:
         body = json.dumps(entry["data"], separators=(",", ":"))
         entry["body"] = body.encode()
     return entry["body"]
+
+
+def points_gzip(root: str) -> bytes:
+    """The points JSON gzipped, compressed once per file version.
+
+    About 3x smaller (s3: 24.8 -> 7.6 MB), which is what a remote
+    browser waits for.
+
+    Args:
+        root: Output folder.
+
+    Returns:
+        Gzip of :func:`points_body`.
+    """
+    entry = _points_entry(root)
+    if entry["gzip"] is None:
+        entry["gzip"] = gzip_bytes(points_body(root))
+    return entry["gzip"]
 
 
 def _error(err: Exception, status: int = 422) -> JSONResponse:
@@ -511,20 +533,24 @@ async def datasets(path: str = Query(...)):
 
 
 @router.get("/points")
-async def points(path: str = Query(...)):
+async def points(request: Request, path: str = Query(...)):
     """Points of the evidence blocks (see :func:`load_points`).
 
     Args:
+        request: The request (gzip when the client accepts it).
         path: As for ``GET /pipeline``.
 
     Returns:
         The columns, or a 422 error.
     """
+    zipped = accepts_gzip(request)
     try:
         root = await run_in_threadpool(resolve_root, path)
-        body = await run_in_threadpool(points_body, root)
+        body = await run_in_threadpool(
+            points_gzip if zipped else points_body, root
+        )
     except FileNotFoundError as err:
         return _error(err, 404)
     except (ValueError, PermissionError) as err:
         return _error(err)
-    return Response(content=body, media_type="application/json")
+    return encoded_response(body, zipped, "application/json")

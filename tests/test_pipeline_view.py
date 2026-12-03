@@ -5,6 +5,7 @@ layout the package's ``viewer-export`` step produces; fused-volume reads
 are replaced by in-memory blocks.
 """
 
+import gzip
 import json
 import os
 import tempfile
@@ -16,6 +17,7 @@ import numpy as np
 import polars as pl
 from fastapi.testclient import TestClient
 
+from see_spot import bleedthrough_api as bt_api
 from see_spot import pipeline_view as pv
 from see_spot.app import app
 
@@ -249,6 +251,49 @@ class TestEndpoints(unittest.TestCase):
         )
         r = self.client.get(api + "/points", params={"path": missing})
         self.assertEqual(r.status_code, 422)
+
+    def test_points_gzip(self):
+        """Points are gzipped when accepted, compressed once, same JSON."""
+        api = "/api/bleedthrough/pipeline/points"
+        plain = self.client.get(
+            api,
+            params={"path": self.out},
+            headers={"Accept-Encoding": "identity"},
+        )
+        self.assertNotIn("content-encoding", plain.headers)
+        r = self.client.get(
+            api, params={"path": self.out}, headers={"Accept-Encoding": "gzip"}
+        )
+        self.assertEqual(r.headers["content-encoding"], "gzip")
+        self.assertEqual(r.headers["vary"], "Accept-Encoding")
+        self.assertEqual(r.json(), plain.json())
+        self.assertEqual(
+            gzip.decompress(pv.points_gzip(self.out)),
+            pv.points_body(self.out),
+        )
+        self.assertIs(pv.points_gzip(self.out), pv.points_gzip(self.out))
+
+    def test_slab_gzip(self):
+        """A slab is gzipped when accepted; headers and bytes unchanged."""
+        data = np.arange(2 * 3 * 4, dtype=np.uint16).reshape(2, 3, 4)
+        url = "/api/bleedthrough/slab"
+        q = {"zarr_path": "s3://b/x.zarr", "count": 2}
+        with mock.patch.object(
+            bt_api.zarr_reader,
+            "read_slab",
+            return_value=(data, 1, (8, 3, 4), 1),
+        ):
+            plain = self.client.get(
+                url, params=q, headers={"Accept-Encoding": "identity"}
+            )
+            r = self.client.get(
+                url, params=q, headers={"Accept-Encoding": "gzip"}
+            )
+        self.assertNotIn("content-encoding", plain.headers)
+        self.assertEqual(r.headers["content-encoding"], "gzip")
+        self.assertEqual(r.headers["x-slab-shape"], "2,3,4")
+        self.assertEqual(r.content, plain.content)
+        self.assertEqual(r.content, data.astype("<u2").tobytes())
 
     def test_removed_routes(self):
         """Region sampling, diagnostics, zones and file routes are gone."""
