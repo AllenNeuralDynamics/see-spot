@@ -657,7 +657,7 @@
 
         function renderFigures() {
             const files = P.result.files || {};
-            [['coverage', 'bt-pipe-cov'], ['alpha_summary', 'bt-pipe-sum']]
+            [['coverage', 'bt-pipe-cov']]
                 .forEach(([key, id]) => {
                     const img = el(id);
                     if (files[key]) {
