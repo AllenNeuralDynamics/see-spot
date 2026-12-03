@@ -620,7 +620,6 @@
             const r = rec();
             const names = r.channels;
             const flagged = flaggedPairs(r);
-            const known = new Set(r.known_leaks || []);
             const data = [];
             names.forEach((s, i) => names.forEach((d, j) => {
                 if (i === j) { data.push([j, i, null, '—']); return; }
@@ -633,7 +632,6 @@
                         ci.hi.toFixed(3) + ']';
                 }
                 if (flagged.has(p)) { label += '\ncoloc'; }
-                if (known.has(p)) { label += '\nknown leak'; }
                 data.push([j, i, (a === null || a === undefined) ? null : a,
                     label]);
             }));
@@ -840,7 +838,6 @@
                 }
             }
             if (flagged.has(p)) { text += '  ⚑ coloc'; }
-            if ((r.known_leaks || []).includes(p)) { text += '  known leak'; }
             return text;
         }
 
