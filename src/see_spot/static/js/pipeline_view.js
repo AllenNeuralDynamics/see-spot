@@ -287,7 +287,7 @@
             source: 'evidence',
             data: { evidence: null, regions: null, both: null },
             zones: {},         // method -> zone columns (viewer export)
-            zonesMode: 'support',
+            zonesMode: 'off',     // overlay hidden for now; select kept
             after: false,
             zeroFlagged: false,
             colour: 'owner',
@@ -474,11 +474,7 @@
                     const jobs = [res.has_points
                         ? getJSON(API + '/points?path=' + q(root))
                         : Promise.resolve(null)];
-                    Object.keys(res.zones || {}).forEach((m) => {
-                        jobs.push(getJSON(API + '/zones?path=' + q(root) +
-                            '&method=' + q(m)).then((z) => { P.zones[m] = z; })
-                            .catch(() => null));
-                    });
+                    if (P.zonesMode !== 'off') { jobs.push(loadZones()); }
                     el('bt-pipe-status').textContent = 'loading points…';
                     return Promise.all(jobs);
                 })
@@ -508,7 +504,7 @@
                     });
                     const ref = ((res.comparison || {}).reference || {}).alpha;
                     el('bt-pipe-spot-wrap').style.display = ref ? '' : 'none';
-                    el('bt-pipe-zones').disabled = !Object.keys(P.zones).length;
+                    el('bt-pipe-zones').disabled = !Object.keys(res.zones || {}).length;
                     useConfig(res);
                     setSource(pts ? 'evidence' : 'regions');
                 })
@@ -1052,7 +1048,8 @@
                     '; at most ' + ZONES_CAP + ' per dye, evenly spaced'));
             }
             parts.push(item('', 'points: ' + (P.colour === 'owner'
-                ? 'colour = nearer dye ray (block std units), as the QC ' +
+                ? 'colour = dye ray (the panel ray nearer to the point, ' +
+                  'axes in block std units), as the QC ' +
                   'figures' : 'colour = ' + P.colour)));
             el('bt-pipe-key').innerHTML = parts.join('');
         }
@@ -1248,8 +1245,24 @@
         });
         el('bt-pipe-zones').addEventListener('change', function () {
             P.zonesMode = this.value;
-            renderGrid();
+            (P.zonesMode === 'off' ? Promise.resolve() : loadZones())
+                .then(renderGrid);
         });
+
+        /**
+         * Fetch the zones of every method of the result that has them
+         * (once; the overlay only needs them when it is on).
+         * @returns {Promise} Resolves when all are loaded.
+         */
+        function loadZones() {
+            const root = P.path;
+            return Promise.all(Object.keys((P.result || {}).zones || {})
+                .filter((m) => !P.zones[m])
+                .map((m) => getJSON(API + '/zones?path=' + q(root) +
+                    '&method=' + q(m))
+                    .then((z) => { if (P.path === root) { P.zones[m] = z; } })
+                    .catch(() => null)));
+        }
         // A full redraw takes a few hundred ms at the default caps, so the
         // label follows the drag and the grid redraws when it pauses.
         let pctTimer = 0;
