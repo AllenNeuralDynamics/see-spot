@@ -2421,9 +2421,12 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     });
 
-    document.querySelectorAll('#bt-sidebar .bt-toggle').forEach((node) => {
+    // Only the size-mode toggles: the pipeline panel in the sidebar has
+    // toggles of its own.
+    document.querySelectorAll('#bt-sidebar .bt-toggle[data-mode]')
+        .forEach((node) => {
         node.addEventListener('click', function () {
-            document.querySelectorAll('#bt-sidebar .bt-toggle')
+            document.querySelectorAll('#bt-sidebar .bt-toggle[data-mode]')
                 .forEach((n) => n.classList.remove('active'));
             this.classList.add('active');
             state.sizeMode = this.dataset.mode;
