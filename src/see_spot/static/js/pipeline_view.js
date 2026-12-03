@@ -7,8 +7,11 @@
  *
  * Layout and rules follow the package's QC figure (qc/dyelines.py
  * alpha_lines) so the page and the PNGs agree:
- *   - panel (i, j), j < i: x = channel j, y = channel i, values are raw
- *     intensity minus the block median (signed, never clipped);
+ *   - panel (i, j), j < i: x = channel j, y = channel i. Default view:
+ *     ONE block in real intensity (raw counts); the rays start at the
+ *     block background (its per-channel median). "All blocks" view: raw
+ *     intensity minus each block's median (signed, never clipped), rays
+ *     from the origin;
  *   - points: a uniform sample of the voxels of each block whose rank
  *     (percentile in its block, channel i or j) is >= the slider value
  *     (default 0 = all voxels); at 95 this is the harness rule (above
@@ -294,6 +297,8 @@
             spot: false,
             ci: true,
             pct: 0,            // percentile threshold, tenths (0-1000)
+            mode: 'block',     // 'block' (one, real intensity) | 'pooled'
+            block: null,       // block id shown in 'block' mode
             cap: 3000,
             hiddenBands: new Set(),
             tile: '',
@@ -412,6 +417,12 @@
 
         function visibleMask(D) {
             const vis = new Uint8Array(D.n);
+            if (P.mode === 'block') {
+                for (let r = 0; r < D.n; r++) {
+                    vis[r] = D.block[r] === P.block ? 1 : 0;
+                }
+                return vis;
+            }
             for (let r = 0; r < D.n; r++) {
                 const b = D.blocks.get(D.block[r]) || {};
                 const bandOk = b.band === undefined ||
@@ -471,9 +482,11 @@
                     P.path = root;
                     P.result = res;
                     P.zones = {};
-                    const jobs = [res.has_points
+                    // The tile map first: the points (12 MB of JSON on
+                    // s3) would slow its requests down on the server.
+                    const jobs = [openRawTiles(res).then(() => (res.has_points
                         ? getJSON(API + '/points?path=' + q(root))
-                        : Promise.resolve(null)];
+                        : null))];
                     if (P.zonesMode !== 'off') { jobs.push(loadZones()); }
                     el('bt-pipe-status').textContent = 'loading points…';
                     return Promise.all(jobs);
@@ -513,6 +526,30 @@
                     toast('Load failed: ' + e.message, 'error');
                 })
                 .finally(() => { btn.disabled = false; });
+        }
+
+        /**
+         * Open the raw tiles the result was computed from (when no path
+         * is set yet) and outline its evidence tiles. Called as soon as
+         * the result arrives, so the tile map does not wait for the points.
+         * @param {object} res GET /pipeline payload.
+         * @returns {Promise<void>} Resolves when the tile map is shown (at
+         *     once when no tiles are opened; never rejects).
+         */
+        function openRawTiles(res) {
+            const first = Object.values(res.methods || {})[0] || {};
+            const input = ((res.config || {}).input || first.input || '')
+                .replace(/\/+$/, '');
+            if (window.seeSpotBleedthroughMarkTiles) {
+                window.seeSpotBleedthroughMarkTiles(
+                    (first.selection || {}).tiles || []);
+            }
+            const path = el('bt-path');
+            if (input && path && !path.value.trim() && !diagState().basePath &&
+                    window.seeSpotBleedthroughOpen) {
+                return window.seeSpotBleedthroughOpen(input);
+            }
+            return Promise.resolve();
         }
 
         /**
@@ -577,39 +614,107 @@
                     'band ' + b + '</label>').join('');
         }
 
+        /**
+         * One label per block: "block 15 · Tile_X_0002_Y_0006 · band 3".
+         * @param {object} D Data set.
+         * @param {number} id Block id.
+         * @returns {string} Label.
+         */
+        function blockLabel(D, id) {
+            const b = D.blocks.get(id) || {};
+            const region = b.source === 'regions';
+            const num = region ? id % REGION_OFFSET : id;
+            return (region ? 'region ' : 'block ') + num +
+                (b.tile ? ' · ' + String(b.tile).replace(/_Z_\d+$/, '') : '') +
+                (b.band !== undefined ? ' · depth band ' + b.band : '');
+        }
+
+        /**
+         * Blocks that hold points, and the default one: the strongest
+         * signal (largest sum over channels of p99.9 / std).
+         * @param {object} D Data set.
+         * @returns {object} {ids, best}.
+         */
+        function blockIds(D) {
+            const seen = new Set(D.block);
+            const ids = Array.from(D.blocks.keys())
+                .filter((id) => seen.has(id)).sort((a, b) => a - b);
+            let best = ids[0];
+            let top = -Infinity;
+            ids.forEach((id) => {
+                const b = D.blocks.get(id);
+                const score = D.names.reduce((acc, c) => {
+                    const hi = ((b.lims || {})[c] || [0, 0])[1];
+                    const sd = (b.std || {})[c] || 1;
+                    return acc + hi / sd;
+                }, 0);
+                if (score > top) { top = score; best = id; }
+            });
+            return { ids: ids, best: best };
+        }
+
+        /** Fill the block selector; keep the shown block if it still exists. */
+        function fillBlocks() {
+            const D = current();
+            const sel = el('bt-pipe-block');
+            if (!D) { sel.innerHTML = ''; return; }
+            const { ids, best } = blockIds(D);
+            if (!ids.includes(P.block)) { P.block = best; }
+            sel.innerHTML = ids.map((id) => '<option value="' + id + '"' +
+                (id === P.block ? ' selected' : '') + '>' +
+                blockLabel(D, id) + '</option>').join('');
+        }
+
+        /** Show the controls of the current mode. */
+        function applyMode() {
+            const one = P.mode === 'block';
+            el('bt-pipe-mode').querySelectorAll('[data-pmode]').forEach((b) =>
+                b.classList.toggle('active', b.dataset.pmode === P.mode));
+            el('bt-pipe-blocknav').style.display = one ? 'flex' : 'none';
+            el('bt-pipe-tile').style.visibility = one ? 'hidden' : '';
+            el('bt-pipe-bands').style.display = one ? 'none' : '';
+        }
+
+        /**
+         * Step to the previous or next block.
+         * @param {number} step -1 or +1.
+         */
+        function stepBlock(step) {
+            const D = current();
+            if (!D) { return; }
+            const { ids } = blockIds(D);
+            const k = ids.indexOf(P.block);
+            P.block = ids[(k + step + ids.length) % ids.length];
+            el('bt-pipe-block').value = String(P.block);
+            renderGrid();
+        }
+
         /* ---------- header, matrix, figures ---------- */
 
+        /**
+         * Dataset name of the raw data a result was computed from:
+         * s3://bucket/<name>/image_radial_correction -> <name>.
+         * @param {string} input unmixing.json / config.yaml input.
+         * @returns {string} The name, or '' when there is none.
+         */
+        function sourceDataset(input) {
+            const parts = String(input || '').replace(/\/+$/, '')
+                .split('/').filter(Boolean);
+            if (/^[a-z0-9]+:$/.test(parts[0] || '')) {   // s3: bucket name
+                return parts[2] || parts[1] || '';
+            }
+            return parts.length > 1 ? parts[parts.length - 2]
+                : (parts[0] || '');
+        }
+
+        /** Header: the dataset name and the raw dataset it comes from. */
         function renderHeader() {
             const r = rec();
-            const sel = r.selection || {};
-            const f = r.flags || {};
-            const pill = (t, cls) => '<span class="bt-pill' +
-                (cls ? ' ' + cls : '') + '">' + t + '</span>';
-            const parts = [
-                '<b>' + r.dataset + '</b>',
-                pill(r.method.name + ' ' + r.method.version),
-                pill((sel.n_tiles || '?') + ' tiles · ' +
-                    (sel.n_blocks || '?') + ' blocks · ' +
-                    (sel.strata || '') + ' arm ' + (sel.arm || '')),
-                pill('B ' + ((r.bootstrap || {}).B || '?') +
-                    ' (unit tile)'),
-                pill(r.created || '')
-            ];
-            if ((r.abstained || []).length) {
-                parts.push(pill('abstained: ' + r.abstained.join(', '),
-                    'warn'));
-            }
-            if ((f.insufficient || []).length) {
-                parts.push(pill('insufficient: ' + f.insufficient.join(', '),
-                    'warn'));
-            }
-            if ((f.colocalization || []).length) {
-                parts.push(pill('colocalization flag: ' +
-                    f.colocalization.join(', '), 'warn'));
-            }
-            el('bt-pipe-header').innerHTML = parts.join(' ') +
-                '<div class="bt-note" style="width:100%;">' +
-                (r.notes || '') + '</div>';
+            const src = sourceDataset(
+                (P.result.config || {}).input || r.input);
+            el('bt-pipe-header').innerHTML = '<b style="font-size:16px;">' +
+                r.dataset + '</b>' + (src ? '<span class="bt-mono" ' +
+                'style="color:#555;">' + src + '</span>' : '');
         }
 
         function renderMatrix() {
@@ -657,7 +762,16 @@
 
         /* ---------- dye-line grid ---------- */
 
-        function axisRanges(D, vals, vis) {
+        /**
+         * Axis range per channel: p0.1-p99.9 of the shown values, always
+         * holding the ray start (the origin, or the block background).
+         * @param {object} D Data set.
+         * @param {Float32Array[]} vals Values per channel (background removed).
+         * @param {Uint8Array} vis Visible rows.
+         * @param {number[]} off Offset per channel added for display.
+         * @returns {object[]} {low, high} per channel.
+         */
+        function axisRanges(D, vals, vis, off) {
             return D.names.map((_, c) => {
                 const xs = [];
                 const bit = 1 << c;
@@ -665,21 +779,34 @@
                     if (!vis[r]) { continue; }
                     const ok = D.hasRank ? D.rank[c][r] >= P.pct
                         : (D.bright[r] & bit);
-                    if (ok) { xs.push(vals[c][r]); }
+                    if (ok) { xs.push(vals[c][r] + off[c]); }
                 }
-                if (!xs.length) { return { low: -1, high: 1 }; }
+                if (!xs.length) { return { low: off[c] - 1, high: off[c] + 1 }; }
                 xs.sort((a, b) => a - b);
                 const at = (f) => xs[Math.min(xs.length - 1,
                     Math.floor(f * xs.length))];
-                return { low: Math.min(0, at(0.001)),
-                    high: Math.max(at(0.999), 1) };
+                return { low: Math.min(off[c], at(0.001)),
+                    high: Math.max(at(0.999), off[c] + 1) };
             });
         }
 
-        function rayLines(k, a, end, horizontal, colour) {
+        /**
+         * Ray end points from the start o = [x0, y0] to the panel edge.
+         * @param {number[]} o Start (origin or block background).
+         * @param {number} a Slope (alpha).
+         * @param {number} end Axis maximum along the dye's own axis.
+         * @param {boolean} horizontal x dye (y = a x) or y dye (x = a y).
+         * @returns {number[][]} Two points.
+         */
+        function rayPoints(o, a, end, horizontal) {
+            const L = horizontal ? end - o[0] : end - o[1];
+            return horizontal ? [[o[0], o[1]], [o[0] + L, o[1] + a * L]]
+                : [[o[0], o[1]], [o[0] + a * L, o[1] + L]];
+        }
+
+        function rayLines(k, a, end, horizontal, colour, o) {
             // Dark underlay + dye colour, as the QC figure strokes them.
-            const pts = horizontal ? [[0, 0], [end, a * end]]
-                : [[0, 0], [a * end, end]];
+            const pts = rayPoints(o, a, end, horizontal);
             return [
                 { type: 'line', xAxisIndex: k, yAxisIndex: k, silent: true,
                     symbol: 'none', data: pts, z: 5,
@@ -690,10 +817,9 @@
             ];
         }
 
-        function wedge(k, lo, hi, end, horizontal) {
-            const p = horizontal
-                ? [[0, 0], [end, lo * end], [end, hi * end]]
-                : [[0, 0], [lo * end, end], [hi * end, end]];
+        function wedge(k, lo, hi, end, horizontal, o) {
+            const p = [o].concat([rayPoints(o, lo, end, horizontal)[1],
+                rayPoints(o, hi, end, horizontal)[1]]);
             return {
                 type: 'custom', xAxisIndex: k, yAxisIndex: k, silent: true,
                 clip: true, data: [[0, 0]], z: 4,
@@ -797,7 +923,8 @@
         }
 
         /**
-         * Panel title line: "x→y +0.542 [0.522, 0.558]" (+ flags).
+         * Panel title line, in plain words:
+         * "594 → 561: 54.2 % (95 % CI 52.2–55.8 %)" (+ ⚑ when flagged).
          * @param {string} p "s->d".
          * @param {object} alpha Drawn alphas.
          * @param {object} r unmixing.json.
@@ -808,17 +935,17 @@
             const [s, d] = p.split('->');
             const a = alpha[p];
             const c = (r.ci || {})[p];
-            let text = s + '→' + d + '  ';
-            if (a === null || a === undefined) {
-                text += (r.abstained || []).includes(s) ? 'abstained' : 'n/a';
+            const pc = (x) => (100 * x).toFixed(1);
+            let text = s + ' → ' + d + ': ';
+            if (a === null || a === undefined || !isFinite(a)) {
+                text += 'not estimated';
             } else {
-                text += fmt(a);
+                text += pc(a) + ' %';
                 if (c && isFinite(c.lo) && isFinite(c.hi)) {
-                    text += ' [' + c.lo.toFixed(3) + ', ' +
-                        c.hi.toFixed(3) + ']';
+                    text += '  (95 % CI ' + pc(c.lo) + '–' + pc(c.hi) + ' %)';
                 }
             }
-            if (flagged.has(p)) { text += '  ⚑ coloc'; }
+            if (flagged.has(p)) { text += '  ⚑'; }
             return text;
         }
 
@@ -829,7 +956,11 @@
             const n = names.length;
             const vals = shownValues(D);
             const vis = visibleMask(D);
-            const ranges = axisRanges(D, vals, vis);
+            const blk = P.mode === 'block' ? D.blocks.get(P.block) || {} : {};
+            // Real intensity in block mode: add the block's raw median back.
+            const off = names.map((c) => (P.mode === 'block' &&
+                isFinite((blk.median || {})[c]) ? blk.median[c] : 0));
+            const ranges = axisRanges(D, vals, vis, off);
             const alpha = viewAlpha(r, P.zeroFlagged);
             const flagged = flaggedPairs(r);
             const ref = ((P.result.comparison || {}).reference || {}).alpha;
@@ -878,8 +1009,8 @@
                     colourGroups(D, rows, i, j, vals, a).forEach((g) => {
                         const flat = new Float32Array(g.rows.length * 2);
                         g.rows.forEach((row, m) => {
-                            flat[2 * m] = vals[j][row];
-                            flat[2 * m + 1] = vals[i][row];
+                            flat[2 * m] = vals[j][row] + off[j];
+                            flat[2 * m + 1] = vals[i][row] + off[i];
                         });
                         P.seriesRows[series.length] = {
                             rows: g.rows, pair: [names[j], names[i]] };
@@ -903,6 +1034,15 @@
                                 : { color: g.colour, opacity: 0.6 } });
                     });
                     const ci = r.ci || {};
+                    const o = [off[j], off[i]];
+                    if (P.mode === 'block') {   // the block background
+                        P.seriesRows[series.length] = null;
+                        series.push({ type: 'scatter', name: 'background',
+                            xAxisIndex: k, yAxisIndex: k, z: 8,
+                            symbolSize: 9, data: [o], silent: true,
+                            itemStyle: { color: '#fff', borderColor: '#000',
+                                borderWidth: 1.6 } });
+                    }
                     if (!P.after) {
                         [[pxy, a.xy, ranges[j].high, true, names[j]],
                             [pyx, a.yx, ranges[i].high, false, names[i]]]
@@ -911,12 +1051,13 @@
                                 if (P.ci && c && isFinite(c.lo) &&
                                         isFinite(c.hi) &&
                                         !(P.zeroFlagged && flagged.has(p))) {
-                                    series.push(wedge(k, c.lo, c.hi, end, hor));
+                                    series.push(wedge(k, c.lo, c.hi, end, hor,
+                                        o));
                                 }
                                 if (av !== null && av !== undefined &&
                                         isFinite(av)) {
                                     rayLines(k, av, end, hor,
-                                        window.seeSpotColor(dye))
+                                        window.seeSpotColor(dye), o)
                                         .forEach((s) => series.push(s));
                                 }
                                 if (P.spot && ref && isFinite(ref[p])) {
@@ -924,8 +1065,7 @@
                                     series.push({ type: 'line', xAxisIndex: k,
                                         yAxisIndex: k, silent: true,
                                         symbol: 'none', z: 7,
-                                        data: hor ? [[0, 0], [e, ref[p] * e]]
-                                            : [[0, 0], [ref[p] * e, e]],
+                                        data: rayPoints(o, ref[p], e, hor),
                                         lineStyle: { color: '#555',
                                             width: 1.3, type: 'dashed' } });
                                 }
@@ -942,7 +1082,9 @@
                 regions: 'picked regions', both: 'evidence + regions' };
             texts.push({ left: '0.5%', top: '97.5%', size: 10,
                 text: (P.after ? 'AFTER exact linear inverse · ' : '') +
-                    'axes = raw − block median · ' + (D.hasRank
+                    (P.mode === 'block' ? blockLabel(D, P.block) +
+                        ' · real intensity · ' : 'all blocks · intensity ' +
+                        'minus each block background · ') + (D.hasRank
                     ? 'voxels with rank ≥ p' + (P.pct / 10).toFixed(1) +
                       ' in x or y (uniform sample)'
                     : 'voxels > p95 in x or y (export 1.0)') + ' · ' +
@@ -1005,7 +1147,13 @@
                 parts.push(item('<line x1="1" y1="11" x2="25" y2="2" ' +
                     'stroke="#000" stroke-width="3.6"/><line x1="1" y1="11" ' +
                     'x2="25" y2="2" stroke="#1976D2" stroke-width="2.2"/>',
-                    'ray = α of the dye in its colour (title: α [95 % CI])'));
+                    'line = share of one dye that shows up in the other ' +
+                    'channel (line colour = the dye; title: share [95 % CI])'));
+                if (P.mode === 'block') {
+                    parts.push(item('<circle cx="13" cy="6" r="4" ' +
+                        'fill="#fff" stroke="#000" stroke-width="1.5"/>',
+                        'background of the block: the lines start here'));
+                }
                 if (P.ci) {
                     parts.push(item('<polygon points="1,11 25,0 25,7" ' +
                         'fill="rgba(0,0,0,0.12)"/>', 'grey wedge = 95 % CI ' +
@@ -1021,8 +1169,12 @@
                             .slice(-2).join('/') + ')'));
                 }
             } else {
-                parts.push(item('', 'after the exact inverse: a correct α ' +
-                    'puts each dye arm on its own axis'));
+                parts.push(item('', 'after correction: with a correct ' +
+                    'share, each dye stays on its own axis'));
+            }
+            if (flaggedPairs(r).size) {
+                parts.push(item('', '⚑ = flagged: the two dyes may label ' +
+                    'the same structure, or the leak is real'));
             }
             if (P.zones[P.method] && P.zonesMode !== 'off') {
                 parts.push(item('<circle cx="13" cy="6" r="4" fill="none" ' +
@@ -1129,6 +1281,8 @@
                 : (P.pct / 10).toFixed(1);
             updateSampleButton();
             if (D) { fillFilters(); }
+            fillBlocks();
+            applyMode();
             P.afterCache = null;
             renderAll();
         }
@@ -1211,6 +1365,18 @@
                     .forEach((x) => x.classList.toggle('active', x === this));
                 renderGrid();
             }));
+        el('bt-pipe-mode').querySelectorAll('[data-pmode]').forEach((b) =>
+            b.addEventListener('click', function () {
+                P.mode = this.dataset.pmode;
+                applyMode();
+                renderGrid();
+            }));
+        el('bt-pipe-block').addEventListener('change', function () {
+            P.block = parseInt(this.value, 10);
+            renderGrid();
+        });
+        el('bt-pipe-prev').addEventListener('click', () => stepBlock(-1));
+        el('bt-pipe-next').addEventListener('click', () => stepBlock(1));
         el('bt-pipe-zero').addEventListener('change', function () {
             P.zeroFlagged = this.checked;
             renderGrid();

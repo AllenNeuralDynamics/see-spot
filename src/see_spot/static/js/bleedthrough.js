@@ -89,11 +89,15 @@ document.addEventListener('DOMContentLoaded', function () {
         ZY: { fixed: 2, row: 0, col: 1, label: 'X' },
         ZX: { fixed: 1, row: 0, col: 2, label: 'Y' }
     };
-    const PREVIEW_TARGET_PX = 512;
-    // Viewer resolution. Deliberately coarse: the slab is for
-    // navigation and contrast, and a smaller plane is what lets a whole
-    // chunk-row of them sit in memory at once.
+    // Viewer resolution: the coarsest level whose plane is at least
+    // VIEW_TARGET_PX wide, read without decimation up to VIEW_MAX_PX.
+    // A finer level decimated down costs 4x the chunk decoding per level
+    // for the same picture (s3 tiles: level 1 /3 = 319 px took ~1.3 s per
+    // channel; level 2 /1 = 477 px takes ~0.5 s).
     const VIEW_TARGET_PX = 320;
+    const VIEW_MAX_PX = 640;
+    // Slab payload budget: the depth shrinks when planes are larger.
+    const SLAB_BUDGET_BYTES = 10e6;
     // Planes per request. Consecutive planes share chunks, so a slab
     // costs about what one plane costs; this is capped by payload, not
     // by read time.
@@ -218,6 +222,12 @@ document.addEventListener('DOMContentLoaded', function () {
         state.markedTiles = new Set(names || []);
         renderMosaic();
     };
+    // ... and opens its raw tiles: resolves once the tile map image is
+    // loaded, so the page can hold heavier requests until then.
+    window.seeSpotBleedthroughOpen = (path) => {
+        pathInput.value = path;
+        return detect();
+    };
 
     /* ---------------- helpers ---------------- */
 
@@ -256,7 +266,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const spec = PLANES[plane];
         for (let i = state.levels.length - 1; i >= 0; i--) {
             const shape = state.levels[i].shape_zyx;
-            if (Math.max(shape[spec.row], shape[spec.col]) >= PREVIEW_TARGET_PX) {
+            if (Math.max(shape[spec.row], shape[spec.col]) >= VIEW_TARGET_PX) {
                 return i;
             }
         }
@@ -856,7 +866,7 @@ document.addEventListener('DOMContentLoaded', function () {
             '&start=' + start +
             '&count=' + state.slabDepth +
             '&level=' + state.viewLevel +
-            '&target_px=' + VIEW_TARGET_PX +
+            '&target_px=' + VIEW_MAX_PX +
             (state.crop
                 ? '&crop=' + [state.crop.row0, state.crop.row1,
                               state.crop.col0, state.crop.col1].join(',')
@@ -1388,9 +1398,12 @@ document.addEventListener('DOMContentLoaded', function () {
         // Slabs are cheapest inside one row of chunks, so prefer the
         // chunk depth along the fixed axis and cap it for payload.
         const chunk = (lvl.chunks_zyx && lvl.chunks_zyx[spec.fixed]) || 0;
-        state.slabDepth = Math.max(
-            1, Math.min(chunk || DEFAULT_SLAB_DEPTH, DEFAULT_SLAB_DEPTH)
-        );
+        const side = Math.max(lvl.shape_zyx[spec.row], lvl.shape_zyx[spec.col]);
+        const px = side / Math.max(1, Math.ceil(side / VIEW_MAX_PX));
+        const byBudget = Math.floor(SLAB_BUDGET_BYTES / (px * px * 2));
+        state.slabDepth = Math.max(1, Math.min(
+            chunk || DEFAULT_SLAB_DEPTH, DEFAULT_SLAB_DEPTH,
+            Math.max(8, byBudget)));
         state.slabs.clear();
         state.pending.clear();
         state.loadToken += 1;
@@ -1511,6 +1524,10 @@ document.addEventListener('DOMContentLoaded', function () {
         tag.textContent = state.mode === 'tiles'
             ? 'tile ' + tileShort(state.tile) : '';
         renderChannels();
+        // The new slider fires 'update' on creation; with the view still
+        // marked ready that fetched a slab that refreshView then dropped
+        // and fetched again (every tile open read its slab twice).
+        state.viewReady = false;
         buildSliceSlider();
         updateNullNote();
         refreshView();
@@ -1651,12 +1668,34 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     /** Detect channels and grid metadata for the current path. */
+    /**
+     * Wait for the tile map image (one atlas PNG) of the view channel.
+     * @returns {Promise<void>} Resolves on load or error (never rejects).
+     */
+    function atlasLoaded() {
+        if (state.mode !== 'tiles' || !el('bt-tiles-show').checked) {
+            return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+            const img = new Image();
+            img.onload = img.onerror = () => resolve();
+            img.src = '/api/bleedthrough/tile-thumbs?base_path=' +
+                encodeURIComponent(state.basePath) + '&channel=' +
+                encodeURIComponent(viewChannel.value);
+        });
+    }
+
+    /**
+     * Detect the volume (fused) or the raw tiles at the path field.
+     * @returns {Promise<void>} Resolves when the volume is shown and, in
+     *     tile mode, the tile map image is loaded (never rejects).
+     */
     function detect() {
         const basePath = pathInput.value.trim();
-        if (!basePath) { return; }
+        if (!basePath) { return Promise.resolve(); }
         detectBtn.disabled = true;
         detectStatus.textContent = 'Detecting channels…';
-        fetch('/api/bleedthrough/detect', {
+        return fetch('/api/bleedthrough/detect', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ base_path: basePath })
@@ -1702,6 +1741,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 el('bt-tiles').style.display = tiles ? 'block' : 'none';
                 updateRegions();
                 if (keep) { selectTile(keep); }
+                return atlasLoaded();
             })
             .catch((error) => {
                 detectStatus.textContent = 'Detection failed';
