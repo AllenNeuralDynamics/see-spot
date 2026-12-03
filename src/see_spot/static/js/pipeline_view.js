@@ -282,6 +282,16 @@
         const PALETTE = ['#1976D2', '#E64A19', '#388E3C', '#7B1FA2',
             '#00838F', '#C2185B', '#F9A825', '#455A64', '#6D4C41',
             '#5E35B1'];
+        // Position colours: viridis in 8 steps (dark = low, yellow = high;
+        // readable with colour-vision deficiency).
+        const POSITION_COLOURS = ['#440154', '#46327E', '#365C8D', '#277F8E',
+            '#1FA187', '#4AC16D', '#A0DA39', '#FDE725'];
+        // Colour option -> plain-language name of the coordinate.
+        const POSITION = {
+            z: 'depth in the tile (z, from the top of the tile)',
+            y: 'position in the tile (y, from the tile edge)',
+            x: 'position in the tile (x, from the tile edge)'
+        };
 
         const P = {
             path: '',
@@ -300,7 +310,7 @@
             mode: 'block',     // 'block' (one, real intensity) | 'pooled'
             block: null,       // block id shown in 'block' mode
             cap: 3000,
-            hiddenBands: new Set(),
+            posScale: null,    // {axis, lo, hi, um} of the shown points
             tile: '',
             seriesRows: [],    // series index -> Int32Array of rows
             afterCache: null   // {key, v}
@@ -425,10 +435,7 @@
             }
             for (let r = 0; r < D.n; r++) {
                 const b = D.blocks.get(D.block[r]) || {};
-                const bandOk = b.band === undefined ||
-                    !P.hiddenBands.has(b.band);
-                const tileOk = !P.tile || b.tile === P.tile;
-                vis[r] = bandOk && tileOk ? 1 : 0;
+                vis[r] = !P.tile || b.tile === P.tile ? 1 : 0;
             }
             return vis;
         }
@@ -596,10 +603,8 @@
         function fillFilters() {
             const D = current();
             const tiles = new Set();
-            const bands = new Set();
             D.blocks.forEach((b) => {
                 if (b.tile) { tiles.add(b.tile); }
-                if (b.band !== undefined) { bands.add(b.band); }
             });
             el('bt-pipe-tile').innerHTML = '<option value="">all tiles (' +
                 tiles.size + ')</option>' + Array.from(tiles).sort()
@@ -607,11 +612,6 @@
                 .join('');
             el('bt-pipe-tile').style.display = tiles.size ? '' : 'none';
             P.tile = '';
-            P.hiddenBands = new Set();
-            el('bt-pipe-bands').innerHTML = Array.from(bands).sort()
-                .map((b) => '<label style="margin-right:6px;">' +
-                    '<input type="checkbox" data-band="' + b + '" checked> ' +
-                    'band ' + b + '</label>').join('');
         }
 
         /**
@@ -672,7 +672,6 @@
                 b.classList.toggle('active', b.dataset.pmode === P.mode));
             el('bt-pipe-blocknav').style.display = one ? 'flex' : 'none';
             el('bt-pipe-tile').style.visibility = one ? 'hidden' : '';
-            el('bt-pipe-bands').style.display = one ? 'none' : '';
         }
 
         /**
@@ -831,6 +830,67 @@
             };
         }
 
+        /**
+         * Level-0 voxel size of the tiles, in µm (z, y, x): the block
+         * voxel of the result divided by 2 per pyramid level (the tile
+         * pyramids halve z, y and x at each level).
+         * @returns {number[]|null} [z, y, x] in µm, or null when unknown.
+         */
+        function voxelUm() {
+            const res = P.result || {};
+            const src = res.manifest || res.config || {};
+            const um = src.block_voxel_um;
+            if (!Array.isArray(um) || um.length !== 3 ||
+                    !isFinite(src.level)) {
+                return null;
+            }
+            return um.map((v) => v / Math.pow(2, src.level));
+        }
+
+        /**
+         * Range of one coordinate over the shown points.
+         * @param {object} D Data set (z, y, x: tile level-0 voxels).
+         * @param {Uint8Array} vis Visible rows.
+         * @param {string} axis 'z', 'y' or 'x'.
+         * @returns {object} {axis, lo, hi, um} (um = µm per voxel or null).
+         */
+        function positionScale(D, vis, axis) {
+            const c = D[axis];
+            let lo = Infinity;
+            let hi = -Infinity;
+            for (let r = 0; r < D.n; r++) {
+                if (vis[r]) {
+                    if (c[r] < lo) { lo = c[r]; }
+                    if (c[r] > hi) { hi = c[r]; }
+                }
+            }
+            const um = voxelUm();
+            return { axis: axis, lo: lo, hi: hi,
+                um: um ? um['zyx'.indexOf(axis)] : null };
+        }
+
+        /**
+         * Colour step (0-7) of one coordinate on the shown range.
+         * @param {number} v Coordinate (voxels).
+         * @param {object} s positionScale result.
+         * @returns {number} Step index.
+         */
+        function positionStep(v, s) {
+            const n = POSITION_COLOURS.length;
+            const f = s.hi > s.lo ? (v - s.lo) / (s.hi - s.lo) : 0;
+            return Math.min(n - 1, Math.max(0, Math.floor(f * n)));
+        }
+
+        /**
+         * A coordinate as text: µm when the voxel size is known.
+         * @param {number} v Coordinate (voxels).
+         * @param {object} s positionScale result.
+         * @returns {string} e.g. "38 µm" or "64 vox".
+         */
+        function positionText(v, s) {
+            return s.um ? Math.round(v * s.um) + ' µm' : v + ' vox';
+        }
+
         function colourGroups(D, rows, i, j, vals, a) {
             // -> [{name, colour, rows}] for one panel.
             const groups = new Map();
@@ -854,6 +914,9 @@
                 } else if (P.colour === 'band') {
                     const band = b.band === undefined ? 0 : b.band;
                     add('band ' + band, PALETTE[band % PALETTE.length], r);
+                } else if (POSITION[P.colour] && P.posScale) {
+                    const k = positionStep(D[P.colour][r], P.posScale);
+                    add(P.colour + ' step ' + k, POSITION_COLOURS[k], r);
                 } else {
                     const sx = (b.std || {})[xs] || 1;
                     const sy = (b.std || {})[ys] || 1;
@@ -895,9 +958,6 @@
                 }
                 if (E) {
                     const b = E.blocks.get(c.block[r]) || {};
-                    if (b.band !== undefined && P.hiddenBands.has(b.band)) {
-                        continue;
-                    }
                     if (P.tile && b.tile !== P.tile) { continue; }
                 }
                 const key = sup >= 0 ? names[sup] : 'other zones';
@@ -961,6 +1021,8 @@
             const off = names.map((c) => (P.mode === 'block' &&
                 isFinite((blk.median || {})[c]) ? blk.median[c] : 0));
             const ranges = axisRanges(D, vals, vis, off);
+            P.posScale = POSITION[P.colour]
+                ? positionScale(D, vis, P.colour) : null;
             const alpha = viewAlpha(r, P.zeroFlagged);
             const flagged = flaggedPairs(r);
             const ref = ((P.result.comparison || {}).reference || {}).alpha;
@@ -1184,10 +1246,26 @@
                     : 'sampled zones (grey: not in a support)') +
                     '; at most ' + ZONES_CAP + ' per dye, evenly spaced'));
             }
-            parts.push(item('', 'points: ' + (P.colour === 'owner'
-                ? 'colour = dye ray (the panel ray nearer to the point, ' +
-                  'axes in block std units), as the QC ' +
-                  'figures' : 'colour = ' + P.colour)));
+            const s = P.posScale;
+            if (POSITION[P.colour] && s && isFinite(s.lo)) {
+                const bar = POSITION_COLOURS.map((c) => '<span style="' +
+                    'display:inline-block;width:14px;height:10px;' +
+                    'vertical-align:middle;background:' + c + ';"></span>')
+                    .join('');
+                parts.push('<span style="white-space:nowrap;">points: ' +
+                    'colour = ' + POSITION[P.colour] + ': ' +
+                    positionText(s.lo, s) + ' ' + bar + ' ' +
+                    positionText(s.hi, s) + ' (range of the points shown)' +
+                    '</span>');
+            } else {
+                parts.push(item('', 'points: ' + (P.colour === 'owner'
+                    ? 'colour = dye ray (the panel ray nearer to the point, ' +
+                      'axes in block std units), as the QC figures'
+                    : P.colour === 'block' ? 'colour = block (one colour ' +
+                      'per block)' : P.colour === 'source' ? 'colour = ' +
+                      'where the point comes from: grey = evidence blocks, ' +
+                      'pink = your picked regions' : 'colour = ' + P.colour)));
+            }
             el('bt-pipe-key').innerHTML = parts.join('');
         }
 
@@ -1428,13 +1506,6 @@
         });
         el('bt-pipe-tile').addEventListener('change', function () {
             P.tile = this.value;
-            renderGrid();
-        });
-        el('bt-pipe-bands').addEventListener('change', (e) => {
-            const band = parseInt(e.target.dataset.band, 10);
-            if (e.target.checked) { P.hiddenBands.delete(band); } else {
-                P.hiddenBands.add(band);
-            }
             renderGrid();
         });
         el('bt-pipe-zoom').addEventListener('click', () => {

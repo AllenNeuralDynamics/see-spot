@@ -636,9 +636,12 @@
                         <span class="bt-label" style="margin:0;">Colour</span>
                         <select id="bt-pipe-colour" class="bt-select" style="width:auto;">
                             <option value="owner" selected>Dye ray</option>
+                            <option value="z">Depth in tile (z)</option>
+                            <option value="y">Position in tile (y)</option>
+                            <option value="x">Position in tile (x)</option>
                             <!-- Depth band colour: kept in the code, hidden (user, 2026-12-03). -->
-                            <option value="block">Block</option>
-                            <option value="source">Source</option>
+                            <option value="block">Block (one colour each)</option>
+                            <option value="source">Evidence vs picked regions</option>
                         </select>
                         <span class="bt-label" style="margin:0;">percentile &ge;</span>
                         <input type="range" id="bt-pipe-pct" min="0" max="999" step="1" value="0" style="width:120px;">
@@ -651,7 +654,6 @@
                             <option value="20000">20 000 (QC)</option>
                         </select>
                         <select id="bt-pipe-tile" class="bt-select" style="width:auto;"></select>
-                        <span id="bt-pipe-bands" style="font-size:12px;"></span>
                         <button id="bt-pipe-zoom" class="bt-btn" style="width:auto;padding:5px 12px;font-size:11px;">Reset zoom</button>
                     </div>
                     <div id="bt-pipe-key" style="font-size:11px;color:#777;margin:2px 0 6px 2px;"></div>
