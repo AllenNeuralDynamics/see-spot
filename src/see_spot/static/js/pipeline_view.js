@@ -19,87 +19,18 @@
  *   - the x dye's ray is y = alpha[j->i] x, the y dye's ray is
  *     x = alpha[i->j] y, both from the origin;
  *   - colour = the nearer of the two rays, each axis in units of the
- *     block's std (pair_line_owner);
- *   - "after" = the exact linear inverse of the unit-diagonal mixing
- *     matrix built from alpha (no clamp), as linear_unmix.
+ *     block's std (pair_line_owner).
  *
- * Point sources share every control: the evidence blocks exported by
- * the package, regions picked with the existing picker (fused volume or
- * raw tiles) and sampled server-side with the same rule, or both. The
- * rank-1 zones the estimator fitted on can be overlaid.
+ * Points = the evidence blocks exported by the package (viewer/). The
+ * page only shows the package output; it estimates nothing.
  *
- * Self-contained closure. Reads the Diagnostics state through the
- * read-only hooks bleedthrough.js exposes on window.
+ * Self-contained closure. Opens the raw tiles and outlines the evidence
+ * tiles through the hooks bleedthrough.js exposes on window.
  */
 (function () {
     'use strict';
 
     /* ---------------- pure maths (exposed for tests) ---------------- */
-
-    /**
-     * Unit-diagonal mixing matrix from alphas: M[d][s] = alpha[s->d].
-     * @param {object} alpha {"s->d": number|null}; null counts as 0.
-     * @param {string[]} names Channel order.
-     * @returns {number[][]} C x C matrix.
-     */
-    function mixing(alpha, names) {
-        return names.map((d, r) => names.map((s, c) => {
-            if (r === c) { return 1; }
-            const a = alpha[s + '->' + d];
-            return (a === null || a === undefined || !isFinite(a)) ? 0 : a;
-        }));
-    }
-
-    /**
-     * Inverse by Gauss-Jordan elimination with partial pivoting.
-     * @param {number[][]} m Square matrix.
-     * @returns {number[][]} Its inverse.
-     * @throws {Error} When the matrix is singular.
-     */
-    function invert(m) {
-        const n = m.length;
-        const a = m.map((row, i) => row.concat(
-            Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))));
-        for (let c = 0; c < n; c++) {
-            let p = c;
-            for (let r = c + 1; r < n; r++) {
-                if (Math.abs(a[r][c]) > Math.abs(a[p][c])) { p = r; }
-            }
-            if (Math.abs(a[p][c]) < 1e-12) {
-                throw new Error('mixing matrix is singular');
-            }
-            [a[c], a[p]] = [a[p], a[c]];
-            const piv = a[c][c];
-            for (let k = 0; k < 2 * n; k++) { a[c][k] /= piv; }
-            for (let r = 0; r < n; r++) {
-                if (r === c) { continue; }
-                const f = a[r][c];
-                if (f === 0) { continue; }
-                for (let k = 0; k < 2 * n; k++) { a[r][k] -= f * a[c][k]; }
-            }
-        }
-        return a.map((row) => row.slice(n));
-    }
-
-    /**
-     * Apply a C x C matrix to every point.
-     * @param {number[][]} m Matrix.
-     * @param {Float32Array[]} v One array per channel.
-     * @returns {Float32Array[]} m v, per channel.
-     */
-    function applyMatrix(m, v) {
-        const n = v.length;
-        const len = v[0].length;
-        const out = v.map(() => new Float32Array(len));
-        for (let r = 0; r < len; r++) {
-            for (let d = 0; d < n; d++) {
-                let s = 0;
-                for (let c = 0; c < n; c++) { s += m[d][c] * v[c][r]; }
-                out[d][r] = s;
-            }
-        }
-        return out;
-    }
 
     /**
      * Port of pair_line_owner (origin 0): is the y dye's ray nearer?
@@ -268,8 +199,7 @@
     }
 
     window.seeSpotPipelineMath = {
-        mixing, invert, applyMatrix, yOwns, flaggedPairs, viewAlpha,
-        panelRows, allocate, rankedRows
+        yOwns, flaggedPairs, viewAlpha, panelRows, allocate, rankedRows
     };
 
     /* ---------------- page ---------------- */
@@ -297,11 +227,7 @@
             path: '',
             result: null,      // GET /pipeline payload
             method: '',
-            source: 'evidence',
-            data: { evidence: null, regions: null, both: null },
-            zones: {},         // method -> zone columns (viewer export)
-            zonesMode: 'off',     // overlay hidden for now; select kept
-            after: false,
+            data: null,        // evidence points (toData), or null
             zeroFlagged: false,
             colour: 'owner',
             spot: false,
@@ -312,8 +238,7 @@
             cap: 3000,
             posScale: null,    // {axis, lo, hi, um} of the shown points
             tile: '',
-            seriesRows: [],    // series index -> Int32Array of rows
-            afterCache: null   // {key, v}
+            seriesRows: []     // series index -> Int32Array of rows
         };
         window.seeSpotPipelineState = P;
 
@@ -345,18 +270,15 @@
          * Typed columns from a points payload.
          * @param {object} pts {channels, n, columns}.
          * @param {object[]} blocks Per-block records.
-         * @param {string} source 'evidence' or 'regions'.
          * @returns {object} Columnar data set.
          */
-        function toData(pts, blocks, source) {
+        function toData(pts, blocks) {
             const c = pts.columns;
             const byId = new Map();
             blocks.forEach((b) => byId.set(b.block_id, b));
             const hasRank = !!c.bin &&
                 pts.channels.every((ch) => c['r_' + ch]);
-            blocks.forEach((b) => { b.source = source; });
             return {
-                source: source,
                 names: pts.channels,
                 n: pts.n,
                 v: pts.channels.map((ch) => Float32Array.from(c['v_' + ch])),
@@ -373,56 +295,7 @@
             };
         }
 
-        const REGION_OFFSET = 100000;  // region block ids in "both"
-        // Hollow zone symbols cannot use ECharts' large mode, so each is
-        // drawn on its own: an even subset keeps a panel fast.
-        const ZONES_CAP = 500;
-
-        /**
-         * Evidence and region points as one data set.
-         * @param {object} E Evidence data.
-         * @param {object} R Region data.
-         * @returns {object} Data set; region block ids + REGION_OFFSET.
-         */
-        function mergeData(E, R) {
-            const cat = (a, b, T) => {
-                const out = new T(a.length + b.length);
-                out.set(a, 0);
-                out.set(b, a.length);
-                return out;
-            };
-            const block = cat(E.block, R.block.map((b) => b + REGION_OFFSET),
-                Int32Array);
-            const blocks = new Map(E.blocks);
-            R.blocks.forEach((b, id) => blocks.set(id + REGION_OFFSET,
-                Object.assign({}, b, { block_id: id + REGION_OFFSET })));
-            const hasRank = E.hasRank && R.hasRank;
-            return {
-                source: 'both',
-                names: E.names,
-                n: E.n + R.n,
-                v: E.v.map((a, k) => cat(a, R.v[k], Float32Array)),
-                rank: hasRank ? E.rank.map((a, k) =>
-                    cat(a, R.rank[k], Uint16Array)) : null,
-                bin: hasRank ? cat(E.bin, R.bin, Uint8Array) : null,
-                hasRank: hasRank,
-                bright: cat(E.bright, R.bright, Uint8Array),
-                block: block,
-                z: cat(E.z, R.z, Int32Array),
-                y: cat(E.y, R.y, Int32Array),
-                x: cat(E.x, R.x, Int32Array),
-                blocks: blocks
-            };
-        }
-
-        function current() {
-            if (P.source !== 'both') { return P.data[P.source]; }
-            if (!P.data.evidence || !P.data.regions) { return null; }
-            if (!P.data.both) {
-                P.data.both = mergeData(P.data.evidence, P.data.regions);
-            }
-            return P.data.both;
-        }
+        function current() { return P.data; }
         function rec() { return P.result.methods[P.method]; }
 
         function visibleMask(D) {
@@ -439,18 +312,6 @@
                 vis[r] = !P.tile || b.tile === P.tile ? 1 : 0;
             }
             return vis;
-        }
-
-        function shownValues(D) {
-            if (!P.after) { return D.v; }
-            const key = D.source + '|' + P.method + '|' + P.zeroFlagged;
-            if (P.afterCache && P.afterCache.key === key) {
-                return P.afterCache.v;
-            }
-            const M = mixing(viewAlpha(rec(), P.zeroFlagged), D.names);
-            const v = applyMatrix(invert(M), D.v);
-            P.afterCache = { key: key, v: v };
-            return v;
         }
 
         /* ---------- load ---------- */
@@ -489,45 +350,30 @@
                 .then((res) => {
                     P.path = root;
                     P.result = res;
-                    P.zones = {};
+                    el('bt-pipe-status').textContent = 'loading points…';
                     // The tile map first: the points (12 MB of JSON on
                     // s3) would slow its requests down on the server.
-                    const jobs = [openRawTiles(res).then(() => (res.has_points
-                        ? getJSON(API + '/points?path=' + q(root))
-                        : null))];
-                    if (P.zonesMode !== 'off') { jobs.push(loadZones()); }
-                    el('bt-pipe-status').textContent = 'loading points…';
-                    return Promise.all(jobs);
+                    return openRawTiles(res).then(() => (res.has_points
+                        ? getJSON(API + '/points?path=' + q(root)) : null));
                 })
-                .then(([pts]) => {
+                .then((pts) => {
                     const res = P.result;
-                    P.data.evidence = pts
-                        ? toData(pts, res.manifest.blocks, 'evidence') : null;
-                    P.data.regions = null;
-                    P.data.both = null;
-                    P.afterCache = null;
+                    P.data = pts ? toData(pts, res.manifest.blocks) : null;
                     const methods = Object.keys(res.methods);
                     P.method = methods.includes('lean') ? 'lean' : methods[0];
                     el('bt-pipe-method').innerHTML = methods.map((m) =>
                         '<option value="' + m + '"' +
                         (m === P.method ? ' selected' : '') + '>' + m +
                         '</option>').join('');
-                    el('bt-pipe-status').textContent = res.dataset + ' · ' +
-                        (pts ? pts.n.toLocaleString() + ' points in ' +
-                            res.manifest.blocks.length + ' evidence blocks'
-                            : 'no viewer export: rays only; pick regions ' +
-                              'and sample them');
+                    el('bt-pipe-status').textContent = pts
+                        ? pts.n.toLocaleString() + ' points in ' +
+                          res.manifest.blocks.length + ' evidence blocks'
+                        : 'rays only: this result has no viewer export';
                     el('bt-pipe-controls').style.display = 'block';
-                    panel.querySelectorAll('[data-src="evidence"],' +
-                        '[data-src="both"]').forEach((b) => {
-                        b.disabled = !pts;
-                        b.title = pts ? '' : 'no viewer export in this result';
-                    });
                     const ref = ((res.comparison || {}).reference || {}).alpha;
                     el('bt-pipe-spot-wrap').style.display = ref ? '' : 'none';
-                    el('bt-pipe-zones').disabled = !Object.keys(res.zones || {}).length;
                     useConfig(res);
-                    setSource(pts ? 'evidence' : 'regions');
+                    initView();
                 })
                 .catch((e) => {
                     el('bt-pipe-status').textContent = '';
@@ -552,8 +398,7 @@
                 window.seeSpotBleedthroughMarkTiles(
                     (first.selection || {}).tiles || []);
             }
-            const path = el('bt-path');
-            if (input && path && !path.value.trim() && !diagState().basePath &&
+            if (input && !diagState().basePath &&
                     window.seeSpotBleedthroughOpen) {
                 return window.seeSpotBleedthroughOpen(input);
             }
@@ -561,44 +406,24 @@
         }
 
         /**
-         * Link the result to the Diagnostics viewer: outline its evidence
-         * tiles, open its raw tiles when no path is set, and use the
-         * package block (level, side) for picked regions.
+         * Outline the evidence tiles of the selected method; warn when the
+         * tiles open in the viewer are not the result's input.
          * @param {object} res GET /pipeline payload.
          */
         function useConfig(res) {
-            const cfg = res.config || {};
             const r = rec();
             const st = diagState();
-            const input = (cfg.input || r.input || '').replace(/\/+$/, '');
+            const input = ((res.config || {}).input || r.input || '')
+                .replace(/\/+$/, '');
             if (window.seeSpotBleedthroughMarkTiles) {
                 window.seeSpotBleedthroughMarkTiles(
                     (r.selection || {}).tiles || []);
             }
-            const path = el('bt-path');
-            if (input && path && !path.value.trim() && !st.basePath) {
-                path.value = input;
-                el('bt-detect').click();
-            } else if (input && st.basePath &&
+            if (input && st.basePath &&
                     st.basePath.replace(/\/+$/, '') !== input) {
                 toast('Note: this result was computed from ' + input +
-                    ', not from the path in the viewer', 'error');
+                    ', not from the tiles open in the viewer', 'error');
             }
-            if (cfg.level === undefined || !cfg.block) { return; }
-            let tries = 0;
-            const wait = setInterval(() => {
-                const s = diagState();
-                tries += 1;
-                if (s.mode === 'tiles' && (s.levels || []).length) {
-                    clearInterval(wait);
-                    window.seeSpotBleedthroughApplyBlock(cfg.level, cfg.block);
-                    el('bt-pipe-src-note').textContent +=
-                        ' Region size set to the package block: ' +
-                        cfg.block + '³ at level ' + cfg.level + '.';
-                } else if (tries > 60) {
-                    clearInterval(wait);
-                }
-            }, 500);
         }
 
         function fillFilters() {
@@ -623,16 +448,14 @@
          */
         function blockLabel(D, id) {
             const b = D.blocks.get(id) || {};
-            const region = b.source === 'regions';
-            const num = region ? id % REGION_OFFSET : id;
-            return (region ? 'region ' : 'block ') + num +
+            return 'block ' + id +
                 (b.tile ? ' · ' + String(b.tile).replace(/_Z_\d+$/, '') : '') +
                 (b.band !== undefined ? ' · depth band ' + b.band : '');
         }
 
         /**
          * The unit shown in 'one tile' mode for a block: its tile name
-         * (picked regions without a tile stay one unit each).
+         * (a block without a tile stays one unit).
          * @param {object} D Data set.
          * @param {number} id Block id.
          * @returns {string} Unit key.
@@ -964,9 +787,6 @@
                 if (P.colour === 'block') {
                     add('block ' + D.block[r],
                         PALETTE[D.block[r] % PALETTE.length], r);
-                } else if (P.colour === 'band') {
-                    const band = b.band === undefined ? 0 : b.band;
-                    add('band ' + band, PALETTE[band % PALETTE.length], r);
                 } else if (POSITION[P.colour] && P.posScale) {
                     const k = positionStep(D[P.colour][r], P.posScale);
                     add(P.colour + ' step ' + k, POSITION_COLOURS[k], r);
@@ -979,60 +799,6 @@
                 }
             });
             return Array.from(groups.values());
-        }
-
-        /**
-         * Zone points of one panel: [{name, colour, hollow, xy}].
-         * @param {number} i y channel index.
-         * @param {number} j x channel index.
-         * @returns {object[]} Groups (support dye, or "other zones").
-         */
-        function zoneGroups(i, j) {
-            const Z = P.zones[P.method];
-            if (!Z || P.zonesMode === 'off') { return []; }
-            const c = Z.columns;
-            const names = Z.channels;
-            let arms = names.map((ch) => c['a_' + ch]);
-            if (P.after) {
-                const key = P.method + '|' + P.zeroFlagged;
-                if (!Z.after || Z.after.key !== key) {
-                    const M = mixing(viewAlpha(rec(), P.zeroFlagged), names);
-                    Z.after = { key: key, v: applyMatrix(invert(M),
-                        arms.map((a) => Float32Array.from(a))) };
-                }
-                arms = Z.after.v;
-            }
-            const E = P.data.evidence;
-            const groups = new Map();
-            for (let r = 0; r < Z.n; r++) {
-                const sup = c.support[r];
-                if (P.zonesMode === 'support' ? sup < 0 : !c.sampled[r]) {
-                    continue;
-                }
-                if (E) {
-                    const b = E.blocks.get(c.block[r]) || {};
-                    if (P.tile && b.tile !== P.tile) { continue; }
-                }
-                const key = sup >= 0 ? names[sup] : 'other zones';
-                if (!groups.has(key)) {
-                    groups.set(key, { name: 'zones ' + key, hollow: sup >= 0,
-                        colour: sup >= 0 ? window.seeSpotColor(names[sup])
-                            : '#9e9e9e', xy: [] });
-                }
-                groups.get(key).xy.push(arms[j][r], arms[i][r]);
-            }
-            return Array.from(groups.values()).map((g) => {
-                const n = g.xy.length / 2;
-                if (n <= ZONES_CAP) { return g; }
-                const xy = new Array(2 * ZONES_CAP);
-                for (let k = 0; k < ZONES_CAP; k++) {
-                    const m = Math.floor(k * n / ZONES_CAP);
-                    xy[2 * k] = g.xy[2 * m];
-                    xy[2 * k + 1] = g.xy[2 * m + 1];
-                }
-                g.xy = xy;
-                return g;
-            });
         }
 
         /**
@@ -1067,7 +833,7 @@
             const r = rec();
             const names = D.names;
             const n = names.length;
-            const vals = shownValues(D);
+            const vals = D.v;
             const vis = visibleMask(D);
             // Real intensity of one tile: each point gets its block's raw
             // median back; the lines start at the tile background.
@@ -1118,8 +884,7 @@
                                 color: window.seeSpotColor(names[i]) } } : {}));
                     const pxy = names[j] + '->' + names[i];
                     const pyx = names[i] + '->' + names[j];
-                    const a = { xy: P.after ? 0 : alpha[pxy],
-                        yx: P.after ? 0 : alpha[pyx] };
+                    const a = { xy: alpha[pxy], yx: alpha[pyx] };
                     const rows = D.hasRank
                         ? rankedRows(D, vis, i, j, P.pct, P.cap)
                         : panelRows(D.bright, vis, i, j, P.cap);
@@ -1139,19 +904,6 @@
                             dimensions: ['x', 'y'], data: flat,
                             itemStyle: { color: g.colour, opacity: 0.5 } });
                     });
-                    zoneGroups(i, j).forEach((g) => {
-                        P.seriesRows[series.length] = null;
-                        series.push({ type: 'scatter', name: g.name,
-                            xAxisIndex: k, yAxisIndex: k, z: 3,
-                            symbolSize: g.hollow ? 5 : 2.5,
-                            large: !g.hollow, largeThreshold: 1500,
-                            dimensions: ['x', 'y'],
-                            data: new Float32Array(g.xy),
-                            itemStyle: g.hollow
-                                ? { color: 'rgba(255,255,255,0)',
-                                    borderColor: g.colour, borderWidth: 1.1 }
-                                : { color: g.colour, opacity: 0.6 } });
-                    });
                     const ci = r.ci || {};
                     const o = [off[j], off[i]];
                     if (P.mode === 'block') {   // the block background
@@ -1162,34 +914,32 @@
                             itemStyle: { color: '#fff', borderColor: '#000',
                                 borderWidth: 1.6 } });
                     }
-                    if (!P.after) {
-                        [[pxy, a.xy, ranges[j].high, true, names[j]],
-                            [pyx, a.yx, ranges[i].high, false, names[i]]]
-                            .forEach(([p, av, end, hor, dye]) => {
-                                const c = ci[p];
-                                if (P.ci && c && isFinite(c.lo) &&
-                                        isFinite(c.hi) &&
-                                        !(P.zeroFlagged && flagged.has(p))) {
-                                    series.push(wedge(k, c.lo, c.hi, end, hor,
-                                        o));
-                                }
-                                if (av !== null && av !== undefined &&
-                                        isFinite(av)) {
-                                    rayLines(k, av, end, hor,
-                                        window.seeSpotColor(dye), o)
-                                        .forEach((s) => series.push(s));
-                                }
-                                if (P.spot && ref && isFinite(ref[p])) {
-                                    const e = end;
-                                    series.push({ type: 'line', xAxisIndex: k,
-                                        yAxisIndex: k, silent: true,
-                                        symbol: 'none', z: 7,
-                                        data: rayPoints(o, ref[p], e, hor),
-                                        lineStyle: { color: '#555',
-                                            width: 1.3, type: 'dashed' } });
-                                }
-                            });
-                    }
+                    [[pxy, a.xy, ranges[j].high, true, names[j]],
+                        [pyx, a.yx, ranges[i].high, false, names[i]]]
+                        .forEach(([p, av, end, hor, dye]) => {
+                            const c = ci[p];
+                            if (P.ci && c && isFinite(c.lo) &&
+                                    isFinite(c.hi) &&
+                                    !(P.zeroFlagged && flagged.has(p))) {
+                                series.push(wedge(k, c.lo, c.hi, end, hor,
+                                    o));
+                            }
+                            if (av !== null && av !== undefined &&
+                                    isFinite(av)) {
+                                rayLines(k, av, end, hor,
+                                    window.seeSpotColor(dye), o)
+                                    .forEach((s) => series.push(s));
+                            }
+                            if (P.spot && ref && isFinite(ref[p])) {
+                                const e = end;
+                                series.push({ type: 'line', xAxisIndex: k,
+                                    yAxisIndex: k, silent: true,
+                                    symbol: 'none', z: 7,
+                                    data: rayPoints(o, ref[p], e, hor),
+                                    lineStyle: { color: '#555',
+                                        width: 1.3, type: 'dashed' } });
+                            }
+                        });
                     texts.push({ left: (left + 0.5) + '%', top: top + '%',
                         text: pairLine(pxy, alpha, r, flagged), size: 10 });
                     texts.push({ left: (left + 0.5) + '%',
@@ -1197,18 +947,15 @@
                         text: pairLine(pyx, alpha, r, flagged), size: 10 });
                 }
             }
-            const src = { evidence: 'evidence blocks',
-                regions: 'picked regions', both: 'evidence + regions' };
             texts.push({ left: '0.5%', top: '97.5%', size: 10,
-                text: (P.after ? 'AFTER exact linear inverse · ' : '') +
-                    (P.mode === 'block' ? unitLabel(D, P.block) + ' · ' +
+                text: (P.mode === 'block' ? unitLabel(D, P.block) + ' · ' +
                         tb.n + ' block' + (tb.n === 1 ? '' : 's') +
                         ' · real intensity · ' : 'all blocks · intensity ' +
                         'minus each block background · ') + (D.hasRank
                     ? 'voxels with rank ≥ p' + (P.pct / 10).toFixed(1) +
                       ' in x or y (uniform sample)'
                     : 'voxels > p95 in x or y (export 1.0)') + ' · ' +
-                    shown.toLocaleString() + ' points · ' + src[D.source] });
+                    shown.toLocaleString() + ' points · evidence blocks' });
             const axisIdx = xAxes.map((_, idx) => idx);
             return {
                 animation: false,
@@ -1228,9 +975,7 @@
             const dom = el('bt-pipe-grid');
             if (!D) {
                 if (grid) { grid.clear(); }
-                el('bt-pipe-key').textContent = P.source === 'regions'
-                    ? 'Place regions on the viewer, then "Sample picked ' +
-                      'regions".' : '';
+                el('bt-pipe-key').textContent = '';
                 return;
             }
             const n = D.names.length;
@@ -1263,47 +1008,34 @@
                 'style="vertical-align:middle;">' + svg + '</svg> ' + text +
                 '</span>';
             const parts = [];
-            if (!P.after) {
+            parts.push(item('<line x1="1" y1="11" x2="25" y2="2" ' +
+                'stroke="#000" stroke-width="3.6"/><line x1="1" y1="11" ' +
+                'x2="25" y2="2" stroke="#1976D2" stroke-width="2.2"/>',
+                'line = share of one dye that shows up in the other ' +
+                'channel (line colour = the dye; title: share [95 % CI])'));
+            if (P.mode === 'block') {
+                parts.push(item('<circle cx="13" cy="6" r="4" ' +
+                    'fill="#fff" stroke="#000" stroke-width="1.5"/>',
+                    'background of the tile (mean of its blocks): ' +
+                    'the lines start here'));
+            }
+            if (P.ci) {
+                parts.push(item('<polygon points="1,11 25,0 25,7" ' +
+                    'fill="rgba(0,0,0,0.12)"/>', 'grey wedge = 95 % CI ' +
+                    '(bootstrap over tiles, B ' + ((r.bootstrap || {}).B ||
+                        '?') + ')'));
+            }
+            if (P.spot && ref) {
                 parts.push(item('<line x1="1" y1="11" x2="25" y2="2" ' +
-                    'stroke="#000" stroke-width="3.6"/><line x1="1" y1="11" ' +
-                    'x2="25" y2="2" stroke="#1976D2" stroke-width="2.2"/>',
-                    'line = share of one dye that shows up in the other ' +
-                    'channel (line colour = the dye; title: share [95 % CI])'));
-                if (P.mode === 'block') {
-                    parts.push(item('<circle cx="13" cy="6" r="4" ' +
-                        'fill="#fff" stroke="#000" stroke-width="1.5"/>',
-                        'background of the tile (mean of its blocks): ' +
-                        'the lines start here'));
-                }
-                if (P.ci) {
-                    parts.push(item('<polygon points="1,11 25,0 25,7" ' +
-                        'fill="rgba(0,0,0,0.12)"/>', 'grey wedge = 95 % CI ' +
-                        '(bootstrap over tiles, B ' + ((r.bootstrap || {}).B ||
-                            '?') + ')'));
-                }
-                if (P.spot && ref) {
-                    parts.push(item('<line x1="1" y1="11" x2="25" y2="2" ' +
-                        'stroke="#555" stroke-width="1.3" ' +
-                        'stroke-dasharray="4,3"/>', 'dashed = HCR spot ratio ' +
-                        'matrix (' + String(((P.result.comparison || {})
-                            .reference || {}).source || '').split('/')
-                            .slice(-2).join('/') + ')'));
-                }
-            } else {
-                parts.push(item('', 'after correction: with a correct ' +
-                    'share, each dye stays on its own axis'));
+                    'stroke="#555" stroke-width="1.3" ' +
+                    'stroke-dasharray="4,3"/>', 'dashed = HCR spot ratio ' +
+                    'matrix (' + String(((P.result.comparison || {})
+                        .reference || {}).source || '').split('/')
+                        .slice(-2).join('/') + ')'));
             }
             if (flaggedPairs(r).size) {
                 parts.push(item('', '⚑ = flagged: the two dyes may label ' +
                     'the same structure, or the leak is real'));
-            }
-            if (P.zones[P.method] && P.zonesMode !== 'off') {
-                parts.push(item('<circle cx="13" cy="6" r="4" fill="none" ' +
-                    'stroke="#388E3C" stroke-width="1.2"/>', (P.zonesMode ===
-                    'support' ? 'zones LEAN fitted on (support of the dye ' +
-                    'in its colour; 1-σ arm; slope = the zone\'s own α)'
-                    : 'sampled zones (grey: not in a support)') +
-                    '; at most ' + ZONES_CAP + ' per dye, evenly spaced'));
             }
             const s = P.posScale;
             if (POSITION[P.colour] && s && isFinite(s.lo)) {
@@ -1330,12 +1062,11 @@
             const D = current();
             const b = D.blocks.get(D.block[row]) || {};
             const names = D.names;
-            const vals = shownValues(D);
             const med = b.median || {};
             const line = names.map((c, k) => c + ' ' +
                 D.v[k][row].toFixed(1) + (med[c] !== undefined
-                    ? ' (raw ' + (D.v[k][row] + med[c]).toFixed(0) + ')' : '') +
-                (P.after ? ' → ' + vals[k][row].toFixed(1) : '')).join('   ');
+                    ? ' (raw ' + (D.v[k][row] + med[c]).toFixed(0) + ')' : ''))
+                .join('   ');
             const card = el('bt-pipe-voxel');
             card.style.display = 'block';
             card.innerHTML = '<b>Voxel</b> — ' + (b.name || 'block ' +
@@ -1376,104 +1107,22 @@
             renderGrid();
         }
 
-        /* ---------- inspect regions ---------- */
-
+        /** Raw-tile viewer state (read-only; set by bleedthrough.js). */
         function diagState() {
-            return window.seeSpotBleedthroughState || { regions: [] };
+            return window.seeSpotBleedthroughState || {};
         }
 
-        function updateSampleButton() {
-            const n = (diagState().regions || []).length;
-            el('bt-pipe-sample').textContent =
-                'Sample picked regions (' + n + ')';
-            el('bt-pipe-sample').disabled = !n || !diagState().basePath;
-        }
-
-        function setSource(src) {
-            P.source = src;
-            panel.querySelectorAll('[data-src]').forEach((b) =>
-                b.classList.toggle('active', b.dataset.src === src));
-            const regions = src !== 'evidence';
-            const tiles = diagState().mode === 'tiles';
-            el('bt-pipe-sample').style.display = regions ? 'block' : 'none';
-            el('bt-pipe-src-note').textContent = (src === 'evidence'
-                ? 'Voxels of the blocks the alphas were estimated from ' +
-                  '(selected tiles x depth bands).'
-                : (tiles
-                    ? 'Regions picked on raw tiles (steps 1–3), sampled ' +
-                      'with the package rule. Raw tiles have no channel ' +
-                      'registration, as in the package.'
-                    : 'Regions picked on the fused volume (steps 1–3). ' +
-                      'The fused volume is stitched and blended, so a ' +
-                      'small mismatch with the rays is a reason to check, ' +
-                      'not proof of a wrong alpha.') +
-                  (src === 'both' ? ' Shown with the evidence blocks ' +
-                      '(colour: Source).' : ''));
+        /** First draw after a load: filters, tile list, mode, figures. */
+        function initView() {
             const D = current();
             const pct = el('bt-pipe-pct');
             pct.disabled = !!D && !D.hasRank;
             el('bt-pipe-pct-val').textContent = pct.disabled ? 'p95 (1.0)'
                 : (P.pct / 10).toFixed(1);
-            updateSampleButton();
             if (D) { fillFilters(); }
             fillBlocks();
             applyMode();
-            P.afterCache = null;
             renderAll();
-        }
-
-        function pollJob(id) {
-            return new Promise((resolve, reject) => {
-                const tick = () => {
-                    fetch('/api/bleedthrough/run-status?job_id=' + id)
-                        .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
-                        .then(({ ok, d }) => {
-                            if (!ok) { throw new Error(d.error || 'failed'); }
-                            if (d.state === 'done') { resolve(d.result); return; }
-                            el('bt-pipe-status').textContent =
-                                (d.stage || '') + ' ' + (d.done || 0) + '/' +
-                                (d.total || 0);
-                            setTimeout(tick, 600);
-                        })
-                        .catch(reject);
-                };
-                tick();
-            });
-        }
-
-        function sampleRegions() {
-            const st = diagState();
-            const size = window.seeSpotBleedthroughBlockSize
-                ? window.seeSpotBleedthroughBlockSize() : [128, 128, 128];
-            const tiles = st.mode === 'tiles';
-            const btn = el('bt-pipe-sample');
-            btn.disabled = true;
-            getJSON(API + '/sample', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    base_path: st.basePath,
-                    mode: tiles ? 'tiles' : 'fused',
-                    channels: rec().channels,
-                    regions: tiles ? st.regions.map((r) => ({
-                        tile: r.tile, center: [r[0], r[1], r[2]] }))
-                        : st.regions,
-                    block_size: size,
-                    level: st.level || 0,
-                    cap: 7000
-                })
-            })
-                .then((d) => pollJob(d.job_id))
-                .then((res) => {
-                    P.data.regions = toData(res, res.blocks, 'regions');
-                    P.data.both = null;
-                    el('bt-pipe-status').textContent = res.n.toLocaleString() +
-                        ' points in ' + res.blocks.length + ' region(s)';
-                    setSource(P.source === 'both' && P.data.evidence
-                        ? 'both' : 'regions');
-                })
-                .catch((e) => toast('Sampling failed: ' + e.message, 'error'))
-                .finally(updateSampleButton);
         }
 
         /* ---------- wiring ---------- */
@@ -1487,19 +1136,8 @@
         });
         el('bt-pipe-method').addEventListener('change', function () {
             P.method = this.value;
-            P.afterCache = null;
             renderAll();
         });
-        panel.querySelectorAll('[data-src]').forEach((b) =>
-            b.addEventListener('click', () => setSource(b.dataset.src)));
-        el('bt-pipe-sample').addEventListener('click', sampleRegions);
-        el('bt-pipe-view').querySelectorAll('[data-view]').forEach((b) =>
-            b.addEventListener('click', function () {
-                P.after = this.dataset.view === 'after';
-                el('bt-pipe-view').querySelectorAll('[data-view]')
-                    .forEach((x) => x.classList.toggle('active', x === this));
-                renderGrid();
-            }));
         el('bt-pipe-mode').querySelectorAll('[data-pmode]').forEach((b) =>
             b.addEventListener('click', function () {
                 P.mode = this.dataset.pmode;
@@ -1528,26 +1166,6 @@
             P.ci = this.checked;
             renderGrid();
         });
-        el('bt-pipe-zones').addEventListener('change', function () {
-            P.zonesMode = this.value;
-            (P.zonesMode === 'off' ? Promise.resolve() : loadZones())
-                .then(renderGrid);
-        });
-
-        /**
-         * Fetch the zones of every method of the result that has them
-         * (once; the overlay only needs them when it is on).
-         * @returns {Promise} Resolves when all are loaded.
-         */
-        function loadZones() {
-            const root = P.path;
-            return Promise.all(Object.keys((P.result || {}).zones || {})
-                .filter((m) => !P.zones[m])
-                .map((m) => getJSON(API + '/zones?path=' + q(root) +
-                    '&method=' + q(m))
-                    .then((z) => { if (P.path === root) { P.zones[m] = z; } })
-                    .catch(() => null)));
-        }
         // A full redraw takes a few hundred ms at the default caps, so the
         // label follows the drag and the grid redraws when it pauses.
         let pctTimer = 0;
@@ -1570,9 +1188,6 @@
                 grid.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
             }
         });
-        // Regions are placed in the Diagnostics closure; keep the count
-        // on the button current without coupling the two scripts.
-        setInterval(updateSampleButton, 1000);
         window.addEventListener('resize', () => {
             if (grid) { grid.resize(); }
             if (matrix) { matrix.resize(); }
