@@ -904,11 +904,7 @@
             const ys = D.names[i];
             rows.forEach((r) => {
                 const b = D.blocks.get(D.block[r]) || {};
-                if (P.colour === 'source') {
-                    const fromRegion = b.source === 'regions';
-                    add(fromRegion ? 'regions' : 'evidence',
-                        fromRegion ? '#E91E63' : '#607D8B', r);
-                } else if (P.colour === 'block') {
+                if (P.colour === 'block') {
                     add('block ' + D.block[r],
                         PALETTE[D.block[r] % PALETTE.length], r);
                 } else if (P.colour === 'band') {
@@ -1262,9 +1258,7 @@
                     ? 'colour = dye ray (the panel ray nearer to the point, ' +
                       'axes in block std units), as the QC figures'
                     : P.colour === 'block' ? 'colour = block (one colour ' +
-                      'per block)' : P.colour === 'source' ? 'colour = ' +
-                      'where the point comes from: grey = evidence blocks, ' +
-                      'pink = your picked regions' : 'colour = ' + P.colour)));
+                      'per block)' : 'colour = ' + P.colour)));
             }
             el('bt-pipe-key').innerHTML = parts.join('');
         }
