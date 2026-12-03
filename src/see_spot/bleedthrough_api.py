@@ -518,6 +518,27 @@ def _to_png(
     Returns:
         PNG bytes.
     """
+    image = Image.fromarray(_stretch(plane, low_pct, high_pct), mode="L")
+    buffer = BytesIO()
+    image.save(buffer, format="PNG", optimize=False)
+    return buffer.getvalue()
+
+
+def _stretch(
+    plane: np.ndarray,
+    low_pct: float = DEFAULT_LOW_PCT,
+    high_pct: float = DEFAULT_HIGH_PCT,
+) -> np.ndarray:
+    """Contrast-stretch a 2-D array to 8 bits between two percentiles.
+
+    Args:
+        plane: Image data.
+        low_pct: Percentile mapped to black.
+        high_pct: Percentile mapped to white.
+
+    Returns:
+        uint8 array of the same shape.
+    """
     data = np.asarray(plane, dtype=np.float32)
     low_pct = float(np.clip(low_pct, 0.0, 100.0))
     high_pct = float(np.clip(high_pct, 0.0, 100.0))
@@ -527,10 +548,7 @@ def _to_png(
     if not np.isfinite(high) or high <= low:
         low, high = float(data.min()), float(max(data.max(), data.min() + 1))
     scaled = np.clip((data - low) / (high - low), 0.0, 1.0)
-    image = Image.fromarray((scaled * 255).astype(np.uint8), mode="L")
-    buffer = BytesIO()
-    image.save(buffer, format="PNG", optimize=False)
-    return buffer.getvalue()
+    return (scaled * 255).astype(np.uint8)
 
 
 def _figure_to_png(figure) -> str:
@@ -877,6 +895,83 @@ async def tile_info(base_path: str = Query(...), tile: str = Query(...)):
     out = _volume_payload(base_path, channels)
     out.update(mode="tiles", tile=tile)
     return out
+
+
+THUMB_CELL = 64  # atlas pixels per tile in the mosaic
+_thumbs_cache: "OrderedDict[Tuple[str, str], bytes]" = OrderedDict()
+_THUMBS_LIMIT = 8
+
+
+def tile_atlas(base_path: str, channel: str, cell: int = THUMB_CELL) -> bytes:
+    """One PNG holding every tile's thumbnail at its grid position.
+
+    Tile ``(x, y)`` fills the ``cell`` x ``cell`` square at column x,
+    row y (centred, aspect kept, strided down to fit), each stretched on
+    its own like ``/plane``. Cached per path and channel.
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        channel: Channel name.
+        cell: Square size of one tile, pixels.
+
+    Returns:
+        PNG bytes of ``(ny * cell, nx * cell)``.
+    """
+    key = (base_path.rstrip("/"), str(channel))
+    with _jobs_lock:
+        hit = _thumbs_cache.get(key)
+    if hit is not None:
+        return hit
+    info = zarr_reader.detect_tiles(base_path)
+    planes = zarr_reader.tile_thumbnails(base_path, channel)
+    grid = info["grid"]
+    atlas = np.zeros((grid["ny"] * cell, grid["nx"] * cell), np.uint8)
+    for tile in info["tiles"]:
+        plane = planes.get(tile["name"])
+        if plane is None:
+            continue
+        step = max(1, -(-max(plane.shape) // cell))
+        small = _stretch(plane[::step, ::step])
+        h, w = small.shape
+        y0 = tile["y"] * cell + (cell - h) // 2
+        x0 = tile["x"] * cell + (cell - w) // 2
+        y1, x1 = y0 + h, x0 + w
+        atlas[y0:y1, x0:x1] = small
+    buffer = BytesIO()
+    Image.fromarray(atlas, mode="L").save(buffer, format="PNG")
+    body = buffer.getvalue()
+    with _jobs_lock:
+        _thumbs_cache[key] = body
+        while len(_thumbs_cache) > _THUMBS_LIMIT:
+            _thumbs_cache.popitem(last=False)
+    return body
+
+
+@router.get("/tile-thumbs")
+async def tile_thumbs(base_path: str = Query(...), channel: str = Query(...)):
+    """Mosaic of all raw tiles of one channel, as one PNG.
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        channel: Channel name.
+
+    Returns:
+        PNG (see :func:`tile_atlas`; cell size in ``X-Cell``), or an
+        error.
+    """
+    try:
+        body = await run_in_threadpool(tile_atlas, base_path, channel)
+    except Exception as err:
+        logger.error("tile-thumbs failed for %s: %s", base_path, err)
+        return JSONResponse(status_code=502, content={"error": str(err)})
+    return Response(
+        content=body,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "X-Cell": str(THUMB_CELL),
+        },
+    )
 
 
 @router.get("/plane")

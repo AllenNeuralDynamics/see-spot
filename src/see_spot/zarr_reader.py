@@ -23,13 +23,16 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import zarr
+from numcodecs import get_codec
 
+from see_spot.s3_handler import s3_handler
 from see_spot.zarr_store import (
     FUSED_SUBDIRS,
     SPATIAL_AXES,
     ChannelInfo,
     MultiscaleInfo,
     ZarrMetadataError,
+    parse_s3_uri,
     zarr_store,
 )
 
@@ -43,6 +46,7 @@ __all__ = [
     "detect_tiles",
     "tile_channels",
     "minmax_around",
+    "tile_thumbnails",
     "validate_common_grid",
     "choose_preview_level",
     "preview_plane",
@@ -206,13 +210,19 @@ def tile_channels(base_path: str, tile: str) -> List[ChannelInfo]:
     rec = next((t for t in info["tiles"] if t["name"] == tile), None)
     if rec is None:
         raise ZarrMetadataError(f"no complete tile {tile!r} under {base_path}")
-    channels = [
-        ChannelInfo(
-            name=c,
-            zarr_path=rec["channels"][c],
-            info=zarr_store.read_multiscale_metadata(rec["channels"][c]),
+    names = info["channels"]
+    # one metadata read per channel, in parallel (own small pool: callers
+    # may already run inside ``_executor``)
+    with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+        metas = list(
+            pool.map(
+                zarr_store.read_multiscale_metadata,
+                [rec["channels"][c] for c in names],
+            )
         )
-        for c in info["channels"]
+    channels = [
+        ChannelInfo(name=c, zarr_path=rec["channels"][c], info=m)
+        for c, m in zip(names, metas)
     ]
     validate_common_grid(channels)
     return channels
@@ -647,6 +657,99 @@ def extract_region_blocks(
         for box in boxes
     ]
     return blocks, origins
+
+
+def _plane_from_chunks(
+    uri: str, level: int, meta: dict, axis_names: Sequence[str], z: int
+) -> Optional[np.ndarray]:
+    """One z plane of a level, read as raw chunk objects (no zarr open).
+
+    ``meta`` is the level's ``.zarray`` from another tile of the same
+    dataset: all raw tiles share one shape, chunking and codec, so the
+    per-tile metadata GETs are skipped.
+
+    Args:
+        uri: ``s3://`` URI of the tile zarr group.
+        level: Resolution level index.
+        meta: Decoded ``.zarray`` of that level (zarr v2).
+        axis_names: Axis names in stored order.
+        z: Plane index at that level.
+
+    Returns:
+        2-D ``(y, x)`` array, or ``None`` if a chunk cannot be read
+        (the caller then falls back to zarr).
+    """
+    codec = get_codec(meta["compressor"]) if meta["compressor"] else None
+    sep = meta.get("dimension_separator", ".")
+    shape, chunks = meta["shape"], meta["chunks"]
+    iz, iy, ix = (list(axis_names).index(a) for a in SPATIAL_AXES)
+    plane = np.full(
+        (shape[iy], shape[ix]), meta["fill_value"] or 0, dtype=meta["dtype"]
+    )
+    bucket, key = parse_s3_uri(uri)
+    for cy in range(math.ceil(shape[iy] / chunks[iy])):
+        for cx in range(math.ceil(shape[ix] / chunks[ix])):
+            index = [0] * len(shape)
+            index[iz], index[iy], index[ix] = z // chunks[iz], cy, cx
+            raw = s3_handler.get_object(
+                key=f"{key}/{level}/" + sep.join(map(str, index)),
+                bucket_name=bucket,
+            )
+            if raw is None:
+                return None
+            data = codec.decode(raw) if codec else raw
+            block = np.frombuffer(data, dtype=meta["dtype"]).reshape(chunks)
+            sel = [0] * len(shape)
+            sel[iz] = z % chunks[iz]
+            sel[iy] = sel[ix] = slice(None)
+            y0, x0 = cy * chunks[iy], cx * chunks[ix]
+            part = plane[y0:y0 + chunks[iy], x0:x0 + chunks[ix]]
+            part[...] = block[tuple(sel)][: part.shape[0], : part.shape[1]]
+    return plane
+
+
+def tile_thumbnails(base_path: str, channel: str) -> Dict[str, np.ndarray]:
+    """Middle z slice of every raw tile at its coarsest level.
+
+    Fast path: the metadata of the first tile is read once, then each
+    tile costs one GET per chunk of its middle plane (one GET at the
+    coarsest level), in parallel. A tile whose chunks cannot be read
+    this way (missing chunk, filters, F order) is read through zarr.
+
+    Args:
+        base_path: ``s3://`` URI of the raw-tile folder.
+        channel: Channel name, e.g. ``"561"``.
+
+    Returns:
+        Tile name -> 2-D ``(y, x)`` array.
+    """
+    _configure_zarr()
+    tiles = [
+        t for t in detect_tiles(base_path)["tiles"] if channel in t["channels"]
+    ]
+    if not tiles:
+        return {}
+    info = zarr_store.read_multiscale_metadata(tiles[0]["channels"][channel])
+    last = len(info.levels) - 1
+    z = info.levels[last].shape_zyx[0] // 2
+    bucket, key = parse_s3_uri(tiles[0]["channels"][channel])
+    meta = zarr_store._get_json(bucket, f"{key}/{last}/.zarray")
+    fast = not meta.get("filters") and meta.get("order", "C") == "C"
+
+    def _one(tile: dict) -> Tuple[str, np.ndarray]:
+        """Coarsest-level middle slice of one tile."""
+        uri = tile["channels"][channel]
+        if fast:
+            plane = _plane_from_chunks(uri, last, meta, info.axis_names, z)
+            if plane is not None:
+                return tile["name"], plane
+        array = zarr_store.open_level(uri, last)
+        box = (z, slice(None), slice(None))
+        return tile["name"], np.asarray(
+            array[_full_index(info.axis_names, box)]
+        )
+
+    return dict(_executor.map(_one, tiles))
 
 
 NG_RANGE_SIDE = 256  # level-0 voxels of the cube a link's range comes from

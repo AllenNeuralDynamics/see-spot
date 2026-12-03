@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 DEFAULT_CACHE_DIR = Path.home() / ".seespot" / "cache"
+# Connections per client: the tile mosaic reads many tiles in parallel
+# (botocore default is 10, which drops connections under load).
+MAX_POOL_CONNECTIONS = 64
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -44,7 +47,8 @@ class S3Handler:
             has_creds = False
 
         if has_creds:
-            self.s3_client = boto3.client("s3")
+            pool = Config(max_pool_connections=MAX_POOL_CONNECTIONS)
+            self.s3_client = boto3.client("s3", config=pool)
             self.s3_resource = boto3.resource("s3")
             logger.info("S3 client initialized with credentials")
         else:
@@ -64,7 +68,11 @@ class S3Handler:
         """
         if self._anon is None:
             self._anon = boto3.client(
-                "s3", config=Config(signature_version=UNSIGNED)
+                "s3",
+                config=Config(
+                    signature_version=UNSIGNED,
+                    max_pool_connections=MAX_POOL_CONNECTIONS,
+                ),
             )
         return self._anon
 

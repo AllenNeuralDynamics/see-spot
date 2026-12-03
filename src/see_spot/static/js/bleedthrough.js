@@ -1401,9 +1401,12 @@ document.addEventListener('DOMContentLoaded', function () {
             if (r.tile) { counts.set(r.tile, (counts.get(r.tile) || 0) + 1); }
         });
         const ch = viewChannel.value;
-        const last = state.levels.length - 1;
-        const zMid = last >= 0
-            ? Math.floor(state.levels[last].shape_zyx[0] / 2) : 0;
+        // One atlas PNG for all tiles (coarsest level, middle z), cut
+        // into cells with background offsets: one request, not one per
+        // tile.
+        const atlas = '/api/bleedthrough/tile-thumbs?base_path=' +
+            encodeURIComponent(state.basePath) + '&channel=' +
+            encodeURIComponent(ch);
         const wanted = state.tiles.map((t) => t.name + '|' + ch).join(',');
         if (box.dataset.key !== wanted) {
             // (Re)build the cells; thumbnails only when channel/tiles change.
@@ -1418,16 +1421,12 @@ document.addEventListener('DOMContentLoaded', function () {
                     'background:#111;grid-column:' + (tile.x + 1) +
                     ';grid-row:' + (tile.y + 1) + ';';
                 node.title = tile.name;
-                const uri = tile.channels[ch];
-                if (uri) {
-                    const img = document.createElement('img');
-                    img.loading = 'lazy';
-                    img.style.cssText = 'width:100%;height:100%;' +
-                        'object-fit:cover;display:block;';
-                    img.src = '/api/bleedthrough/plane?zarr_path=' +
-                        encodeURIComponent(uri) + '&plane=XY&position=' +
-                        zMid + '&level=' + last;
-                    node.appendChild(img);
+                if (tile.channels[ch]) {
+                    node.style.backgroundImage = 'url("' + atlas + '")';
+                    node.style.backgroundSize = (nx * cell) + 'px ' +
+                        (state.tileGrid.ny * cell) + 'px';
+                    node.style.backgroundPosition = (-tile.x * cell) +
+                        'px ' + (-tile.y * cell) + 'px';
                 }
                 const badge = document.createElement('span');
                 badge.className = 'bt-tile-badge';

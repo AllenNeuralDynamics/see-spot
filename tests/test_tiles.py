@@ -317,3 +317,218 @@ class TestTileSampling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def zarray(shape=(1, 1, 32, 32, 32), chunks=(1, 1, 32, 32, 32), **kw):
+    """``.zarray`` of a raw-tile level (blosc zstd, like the real tiles)."""
+    meta = {
+        "chunks": list(chunks),
+        "compressor": {
+            "id": "blosc", "cname": "zstd", "clevel": 3,
+            "shuffle": 1, "blocksize": 0,
+        },
+        "dimension_separator": "/",
+        "dtype": "<u2",
+        "fill_value": 0,
+        "filters": None,
+        "order": "C",
+        "shape": list(shape),
+        "zarr_format": 2,
+    }
+    meta.update(kw)
+    return meta
+
+
+class TestThumbFastPath(unittest.TestCase):
+    """Middle planes read as raw chunk objects, zarr only as fallback."""
+
+    def setUp(self):
+        """Store of 5-D tiles: level 1 is (1,1,32,40,52), chunks 16^3."""
+        from numcodecs import get_codec
+
+        zr._tiles_cache.clear()
+        self.addCleanup(zr._tiles_cache.clear)
+        self.meta = zarray((1, 1, 32, 40, 52), (1, 1, 16, 16, 16))
+        codec = get_codec(self.meta["compressor"])
+        rng = np.random.default_rng(0)
+        self.full, self.objects, self.opened = {}, {}, []
+        for tile in (T0, T1):
+            arr = rng.integers(0, 4000, (1, 1, 32, 40, 52), dtype=np.uint16)
+            self.full[tile] = arr
+            for cy in range(3):
+                for cx in range(4):
+                    chunk = np.zeros((1, 1, 16, 16, 16), np.uint16)
+                    part = arr[:, :, 16:32, 16 * cy:16 * cy + 16,
+                               16 * cx:16 * cx + 16]
+                    chunk[..., : part.shape[3], : part.shape[4]] = part
+                    key = (f"HCR_1/SPIM/{tile}_ch_561.ome.zarr/1/"
+                           f"0/0/1/{cy}/{cx}")
+                    self.objects[key] = codec.encode(chunk)
+
+        def open_level(uri, level):
+            """zarr fallback: the full level array."""
+            self.opened.append(uri)
+            return self.full[T0 if T0 in uri else T1]
+
+        for p in (
+            mock.patch.object(
+                zs.s3_handler, "list_prefixes", return_value=listing()
+            ),
+            mock.patch.object(
+                zs.zarr_store, "read_multiscale_metadata", return_value=info()
+            ),
+            mock.patch.object(
+                zs.zarr_store, "_get_json", side_effect=lambda b, k: self.meta
+            ),
+            mock.patch.object(
+                zs.s3_handler,
+                "get_object",
+                side_effect=lambda key, bucket_name: self.objects.get(key),
+            ),
+            mock.patch.object(zs.zarr_store, "open_level", open_level),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_chunks_assembled(self):
+        """2-D plane from 3x4 chunks (edge chunks cut) == array slice."""
+        got = zr.tile_thumbnails(BASE, "561")
+        for tile in (T0, T1):
+            np.testing.assert_array_equal(got[tile], self.full[tile][0, 0, 16])
+        self.assertEqual(self.opened, [])
+
+    def test_missing_chunk_falls_back(self):
+        """A missing chunk object -> that tile is read through zarr."""
+        self.objects = {
+            k: v for k, v in self.objects.items() if T1 not in k or "2/3" not in k
+        }
+        got = zr.tile_thumbnails(BASE, "561")
+        np.testing.assert_array_equal(got[T1], self.full[T1][0, 0, 16])
+        self.assertEqual(len(self.opened), 1)
+        self.assertIn(T1, self.opened[0])
+
+    def test_filters_use_zarr(self):
+        """Filters or F order -> no fast path; no tiles -> empty."""
+        self.meta["filters"] = [{"id": "delta", "dtype": "<u2"}]
+        got = zr.tile_thumbnails(BASE, "561")
+        np.testing.assert_array_equal(got[T0], self.full[T0][0, 0, 16])
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(zr.tile_thumbnails(BASE, "999"), {})
+
+    def test_uncompressed(self):
+        """No compressor: chunk bytes are the raw array."""
+        self.meta["compressor"] = None
+        self.objects = {
+            k: self.full[T0 if T0 in k else T1][
+                :, :, 16:32, 16 * int(k[-3]):16 * int(k[-3]) + 16,
+                16 * int(k[-1]):16 * int(k[-1]) + 16,
+            ].copy().tobytes()
+            for k in self.objects if k.endswith("0/0")
+        }
+        self.meta["shape"] = [1, 1, 32, 16, 16]
+        plane = zr._plane_from_chunks(
+            f"{BASE}/{T0}_ch_561.ome.zarr", 1, self.meta,
+            ("t", "c", "z", "y", "x"), 16,
+        )
+        np.testing.assert_array_equal(plane, self.full[T0][0, 0, 16, :16, :16])
+
+
+class TestTileAtlas(unittest.TestCase):
+    """The mosaic: one PNG of all tiles' coarsest middle slices."""
+
+    def setUp(self):
+        """Mock the listing, metadata and reads; clear the caches."""
+        from see_spot import bleedthrough_api as api
+
+        self.api = api
+        zr._tiles_cache.clear()
+        api._thumbs_cache.clear()
+        self.addCleanup(zr._tiles_cache.clear)
+        self.addCleanup(api._thumbs_cache.clear)
+        self.reads = []
+
+        def open_level(uri, level):
+            """Level-1 array; tile T1 is brighter in its middle slice."""
+            self.reads.append((uri, level))
+            arr = np.zeros((1, 1, 32, 32, 32), np.uint16)
+            arr[0, 0, 16, :, 16:] = 500 if T1 in uri else 100
+            return arr
+
+        for p in (
+            mock.patch.object(
+                zs.s3_handler, "list_prefixes", return_value=listing()
+            ),
+            mock.patch.object(
+                zs.zarr_store, "read_multiscale_metadata", return_value=info()
+            ),
+            mock.patch.object(zs.zarr_store, "open_level", open_level),
+            # no chunk objects -> every tile takes the zarr fallback
+            mock.patch.object(
+                zs.zarr_store, "_get_json", return_value=zarray()
+            ),
+            mock.patch.object(zs.s3_handler, "get_object", return_value=None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_thumbnails(self):
+        """Complete tiles only, coarsest level, middle z."""
+        got = zr.tile_thumbnails(BASE, "561")
+        self.assertEqual(sorted(got), [T0, T1])
+        self.assertEqual(got[T1].shape, (32, 32))
+        self.assertEqual(int(got[T1].max()), 500)
+        self.assertEqual({lvl for _, lvl in self.reads}, {1})
+
+    def test_atlas_layout_and_cache(self):
+        """Tile (x, y) at column x, row y; cached per path + channel."""
+        from io import BytesIO
+
+        from PIL import Image
+
+        body = self.api.tile_atlas(BASE, "561", cell=16)
+        img = np.asarray(Image.open(BytesIO(body)))
+        self.assertEqual(img.shape, (3 * 16, 2 * 16))  # ny 3, nx 2
+        t1 = img[32:48, 16:32]  # T1 = X1 Y2
+        self.assertEqual(int(t1[:, 8:].min()), 255)  # bright half
+        self.assertEqual(int(t1[:, :8].max()), 0)
+        self.assertEqual(int(img[16:32, :].max()), 0)  # no tile at y 1
+        n = len(self.reads)
+        self.assertIs(self.api.tile_atlas(BASE + "/", "561", cell=16), body)
+        self.assertEqual(len(self.reads), n)
+
+    def test_endpoint(self):
+        """PNG with the cell size; a failure is a 502."""
+        client = TestClient(app)
+        api = "/api/bleedthrough/tile-thumbs"
+        r = client.get(api, params={"base_path": BASE, "channel": "488"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers["content-type"], "image/png")
+        self.assertEqual(r.headers["x-cell"], str(self.api.THUMB_CELL))
+        with mock.patch.object(
+            zr, "tile_thumbnails", side_effect=OSError("network")
+        ):
+            r = client.get(api, params={"base_path": BASE, "channel": "561"})
+        self.assertEqual(r.status_code, 502)
+
+
+class TestTileAtlasEdges(TestTileAtlas):
+    """A tile without a slice stays black; the cache is bounded."""
+
+    def test_missing_and_eviction(self):
+        """Only T0 read -> T1 cell empty; cache keeps the last 8."""
+        from io import BytesIO
+
+        from PIL import Image
+
+        plane = np.full((32, 32), 7, np.uint16)
+        plane[0, 0] = 9
+        with mock.patch.object(
+            zr, "tile_thumbnails", return_value={T0: plane}
+        ):
+            img = np.asarray(
+                Image.open(BytesIO(self.api.tile_atlas(BASE, "x", cell=16)))
+            )
+            self.assertEqual(int(img[32:48, 16:32].max()), 0)
+            for k in range(self.api._THUMBS_LIMIT + 1):
+                self.api.tile_atlas(BASE, f"c{k}", cell=16)
+        self.assertEqual(len(self.api._thumbs_cache), self.api._THUMBS_LIMIT)
