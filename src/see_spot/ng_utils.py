@@ -82,6 +82,8 @@ def create_link_no_upload(
     point_annotation=None,
     output_folder=None,
     visible_channels=None,
+    ranges=None,
+    layout=None,
 ):
     """
     Create a Neuroglancer JSON file for multiple channels with a single point annotation.
@@ -104,6 +106,10 @@ def create_link_no_upload(
         as a layer but starts hidden, so a pairwise view does not open
         with every channel blended over every other. None, the default,
         leaves all channels visible.
+    ranges (dict, optional): Path -> (min, max) display range of that
+        layer; layers not listed keep ``[90, max_dr]``.
+    layout (str, optional): Neuroglancer layout, e.g. ``"xy"`` for the
+        single y-x cross-section; None keeps the default 4-panel view.
 
     Returns:
     str: URL to the Neuroglancer link
@@ -160,7 +166,13 @@ def create_link_no_upload(
             "type": "image",
             "source": fused_path,
             "channel": 0,
-            "shaderControls": {"normalized": {"range": [90, max_dr]}},
+            "shaderControls": {
+                "normalized": {
+                    "range": list(
+                        (ranges or {}).get(fused_path, (90, max_dr))
+                    )
+                }
+            },
             "shader": {
                 "color": hex_str,
                 "emitter": "RGB",
@@ -257,6 +269,8 @@ def create_link_no_upload(
     state_dict["layers"].append(annotation_layer)
     state_dict["crossSectionScale"] = cross_section_scale
     state_dict["position"] = position
+    if layout is not None:
+        state_dict["layout"] = layout
 
     direct_url = create_direct_neuroglancer_url(state_dict)
 

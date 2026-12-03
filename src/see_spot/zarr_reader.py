@@ -42,6 +42,7 @@ __all__ = [
     "detect_channels",
     "detect_tiles",
     "tile_channels",
+    "minmax_around",
     "validate_common_grid",
     "choose_preview_level",
     "preview_plane",
@@ -646,6 +647,53 @@ def extract_region_blocks(
         for box in boxes
     ]
     return blocks, origins
+
+
+NG_RANGE_SIDE = 256  # level-0 voxels of the cube a link's range comes from
+NG_RANGE_LEVEL = 1  # read level: 2x coarser keeps the read small
+
+
+def minmax_around(
+    zarr_paths: Sequence[str],
+    centre_zyx: Sequence[int],
+    side: int = NG_RANGE_SIDE,
+    level: int = NG_RANGE_LEVEL,
+) -> Dict[str, Tuple[float, float]]:
+    """Intensity min and max of each channel around one voxel.
+
+    Used as the Neuroglancer display range of a link: the cube is the
+    neighbourhood the link opens on, so the range fits what is shown.
+
+    Args:
+        zarr_paths: One zarr URI per channel.
+        centre_zyx: Centre in level-0 voxels.
+        side: Cube side in level-0 voxels.
+        level: Pyramid level read (clamped to the levels present).
+
+    Returns:
+        URI -> ``(min, max)`` of the cube at that level.
+    """
+    _configure_zarr()
+
+    def _one(path: str) -> Tuple[str, Tuple[float, float]]:
+        """Min and max of one channel."""
+        info = zarr_store.read_multiscale_metadata(path)
+        lvl = max(0, min(int(level), len(info.levels) - 1))
+        factors = level_scale_factors(info, lvl)
+        centre = [
+            int(round(float(centre_zyx[i]) / factors[i])) for i in range(3)
+        ]
+        shape = info.levels[lvl].shape_zyx
+        size = [
+            max(1, min(int(round(side / factors[i])), int(shape[i])))
+            for i in range(3)
+        ]
+        box = clamp_box(centre, size, shape)
+        array = zarr_store.open_level(path, lvl)
+        data = np.asarray(array[_full_index(info.axis_names, box)])
+        return path, (float(data.min()), float(data.max()))
+
+    return dict(_executor.map(_one, list(zarr_paths)))
 
 
 def estimate_chunk_reads(info: MultiscaleInfo, size_zyx: Sequence[int]) -> int:

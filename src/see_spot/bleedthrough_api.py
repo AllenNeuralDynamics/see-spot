@@ -1333,6 +1333,9 @@ async def ng_link(payload: Dict[str, Any]):
         payload: JSON body with ``zarr_paths`` and a ``position`` given
             as level-0 ``[z, y, x]``. An optional ``channels`` list
             names the channels to start visible; the rest load hidden.
+            The link opens in the y-x view (``layout``, default
+            ``"xy"``), and each layer's display range is the min-max of
+            a cube around the voxel (the fixed range if the read fails).
 
     Returns:
         A dict holding the Neuroglancer ``url``.
@@ -1352,6 +1355,13 @@ async def ng_link(payload: Dict[str, Any]):
 
     z, y, x = (int(v) for v in position)
     try:
+        ranges = await run_in_threadpool(
+            zarr_reader.minmax_around, paths, [z, y, x]
+        )
+    except Exception as err:
+        logger.warning("ng-link range read failed: %s", err)
+        ranges = None
+    try:
         url = await run_in_threadpool(
             ng_utils.create_link_no_upload,
             paths,
@@ -1362,6 +1372,8 @@ async def ng_link(payload: Dict[str, Any]):
             position=[x, y, z, 0],
             point_annotation=[x, y, z, 0.5, 0],
             visible_channels=visible,
+            ranges=ranges,
+            layout=body.get("layout", "xy"),
         )
     except Exception as err:
         logger.error("ng-link failed: %s", err, exc_info=True)
