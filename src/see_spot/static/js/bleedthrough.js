@@ -127,6 +127,15 @@ document.addEventListener('DOMContentLoaded', function () {
     // boundaries entirely once it lands.
     const VOLUME_TARGET_PX = 192;
     const VOLUME_BUDGET_BYTES = 24 * 1024 * 1024;
+    // Zoom: a wheel notch scales by ZOOM_STEP; the zoomed window is read
+    // at the coarsest level that still gives ZOOM_TARGET_PX pixels, so
+    // the image gets sharper as you zoom in. ZOOM_MIN_VOX = smallest
+    // window (level-0 voxels).
+    const ZOOM_STEP = 1.25;
+    const ZOOM_TARGET_PX = 512;
+    const ZOOM_MIN_VOX = 48;
+    const ZOOM_IDLE_MS = 250;
+    const DRAG_PX = 4;
     // Quiet period before fetching a sharper slab.
     const SHARPEN_IDLE_MS = 500;
     const PROGRESS_LABELS = {
@@ -190,6 +199,7 @@ document.addEventListener('DOMContentLoaded', function () {
         loadToken: 0,
         viewReady: false,
         crop: null,            // {row0,row1,col0,col1} at view level
+        zoomed: false,         // crop set by wheel/drag (not auto-fit)
         autoFitDone: false,
         volume: null,          // whole plane stack, low resolution
         volumeKey: null,
@@ -1026,6 +1036,8 @@ document.addEventListener('DOMContentLoaded', function () {
     function showFrame(rec) {
         viewerImg.getContext('2d').putImageData(state.frame, 0, 0);
         viewerImg.style.display = 'block';
+        viewerImg.style.transform = '';   // end of a zoom/drag preview
+        pinsBox.style.display = '';
         const shape = state.levels[state.viewLevel].shape_zyx;
         const spec = PLANES[state.plane];
         viewerDims.textContent = rec.cols + ' x ' + rec.rows +
@@ -1120,7 +1132,7 @@ document.addEventListener('DOMContentLoaded', function () {
             .then((loaded) => {
                 if (token !== state.loadToken) { return; }
                 draw(loaded);
-                viewerHint.textContent = 'Click to place a block · ' +
+                viewerHint.textContent = 'Scroll = zoom · drag = move · click = pick a region · ' +
                     'overlay of ' + chs.length + ' channels';
                 chs.forEach((c) => prefetchNeighbour(c, pos, start));
             })
@@ -1232,7 +1244,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (token !== state.loadToken) { return; }
                 paint(loaded, Math.min(pos - start, loaded.n - 1));
                 viewerHint.textContent =
-                    'Click to place a block · ' + loaded.n +
+                    'Scroll = zoom · drag = move · click = pick a region · ' + loaded.n +
                     ' planes cached';
                 if (autoFit(loaded)) { return; }
                 prefetchNeighbour(ch, pos, start);
@@ -1261,6 +1273,7 @@ document.addEventListener('DOMContentLoaded', function () {
      * @param {object} ch Channel record.
      */
     function preloadVolume(ch) {
+        if (state.zoomed) { return; }   // fine levels: slabs only
         const spec = PLANES[state.plane];
         const lvl = state.levels[state.viewLevel];
         const box = viewBox();
@@ -1315,7 +1328,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 state.volumeKey = key;
                 state.volumeLoading = null;
                 viewerHint.textContent =
-                    'Click to place a block · all ' + rec.n +
+                    'Scroll = zoom · drag = move · click = pick a region · all ' + rec.n +
                     ' planes cached';
             })
             .catch(() => { state.volumeLoading = null; });
@@ -1393,17 +1406,9 @@ document.addEventListener('DOMContentLoaded', function () {
     function refreshView() {
         if (!state.levels.length) { return; }
         state.viewLevel = chooseLevel(state.plane);
-        const spec = PLANES[state.plane];
-        const lvl = state.levels[state.viewLevel];
-        // Slabs are cheapest inside one row of chunks, so prefer the
-        // chunk depth along the fixed axis and cap it for payload.
-        const chunk = (lvl.chunks_zyx && lvl.chunks_zyx[spec.fixed]) || 0;
-        const side = Math.max(lvl.shape_zyx[spec.row], lvl.shape_zyx[spec.col]);
-        const px = side / Math.max(1, Math.ceil(side / VIEW_MAX_PX));
-        const byBudget = Math.floor(SLAB_BUDGET_BYTES / (px * px * 2));
-        state.slabDepth = Math.max(1, Math.min(
-            chunk || DEFAULT_SLAB_DEPTH, DEFAULT_SLAB_DEPTH,
-            Math.max(8, byBudget)));
+        state.crop = null;
+        setSlabDepth();
+        state.zoomed = false;
         state.slabs.clear();
         state.pending.clear();
         state.loadToken += 1;
@@ -1417,6 +1422,79 @@ document.addEventListener('DOMContentLoaded', function () {
         state.volumeLoading = null;
         setZoomToggle('fit');
         showSlice();
+    }
+
+    /**
+     * Planes per slab at the view level. Slabs are cheapest inside one
+     * row of chunks, so prefer the chunk depth along the fixed axis and
+     * cap it for payload.
+     */
+    function setSlabDepth() {
+        const spec = PLANES[state.plane];
+        const lvl = state.levels[state.viewLevel];
+        const chunk = (lvl.chunks_zyx && lvl.chunks_zyx[spec.fixed]) || 0;
+        const box = state.crop || { row0: 0, row1: lvl.shape_zyx[spec.row],
+            col0: 0, col1: lvl.shape_zyx[spec.col] };
+        const side = Math.max(box.row1 - box.row0, box.col1 - box.col0);
+        const px = side / Math.max(1, Math.ceil(side / VIEW_MAX_PX));
+        const byBudget = Math.floor(SLAB_BUDGET_BYTES / (px * px * 2));
+        state.slabDepth = Math.max(1, Math.min(
+            chunk || DEFAULT_SLAB_DEPTH, DEFAULT_SLAB_DEPTH,
+            Math.max(8, byBudget)));
+    }
+
+    /**
+     * The shown window in level-0 voxels (rows and columns of the plane).
+     * @returns {object} ``{r0, r1, c0, c1}``.
+     */
+    function viewBoxL0() {
+        const spec = PLANES[state.plane];
+        const box = viewBox();
+        const ratio = levelRatio(state.viewLevel);
+        return { r0: box.row0 * ratio[spec.row], r1: box.row1 * ratio[spec.row],
+            c0: box.col0 * ratio[spec.col], c1: box.col1 * ratio[spec.col] };
+    }
+
+    /**
+     * Show a window of the plane (level-0 voxels), read at the coarsest
+     * level that still gives ZOOM_TARGET_PX pixels across it. A window
+     * that covers the whole plane goes back to the fitted view.
+     * @param {object} b ``{r0, r1, c0, c1}`` in level-0 voxels.
+     */
+    function showWindow(b) {
+        const spec = PLANES[state.plane];
+        const rows = state.shape0[spec.row];
+        const cols = state.shape0[spec.col];
+        const h = Math.min(rows, Math.max(ZOOM_MIN_VOX, b.r1 - b.r0));
+        const w = Math.min(cols, Math.max(ZOOM_MIN_VOX, b.c1 - b.c0));
+        if (h >= rows * 0.98 && w >= cols * 0.98) {
+            refreshView();   // zoomed all the way out: fit again
+            return;
+        }
+        const r0 = Math.min(Math.max(0, b.r0), rows - h);
+        const c0 = Math.min(Math.max(0, b.c0), cols - w);
+        let level = 0;
+        for (let i = state.levels.length - 1; i >= 0; i--) {
+            const ratio = levelRatio(i);
+            if (Math.max(h / ratio[spec.row], w / ratio[spec.col]) >=
+                    ZOOM_TARGET_PX) {
+                level = i;
+                break;
+            }
+        }
+        const ratio = levelRatio(level);
+        state.viewLevel = level;
+        state.zoomed = true;
+        state.autoFitDone = true;
+        setZoomToggle('');
+        state.crop = {
+            row0: Math.floor(r0 / ratio[spec.row]),
+            row1: Math.ceil((r0 + h) / ratio[spec.row]),
+            col0: Math.floor(c0 / ratio[spec.col]),
+            col1: Math.ceil((c0 + w) / ratio[spec.col])
+        };
+        setSlabDepth();
+        setCrop(state.crop);
     }
 
     /** Draw region markers over the viewer image. */
@@ -1450,7 +1528,73 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
+    // Zoom (wheel, about the cursor) and move (drag, when zoomed in).
+    // The canvas is scaled/moved with CSS at once as a preview; the
+    // sharp window is fetched when the gesture settles.
+    const gesture = { wheel: null, timer: null, drag: null, dragged: false };
+
+    viewerWrap.addEventListener('wheel', function (event) {
+        if (!state.shape0 || !viewerImg.clientWidth) { return; }
+        event.preventDefault();
+        if (!gesture.wheel) {
+            const rect = viewerImg.getBoundingClientRect();
+            const fr = (event.clientY - rect.top) / rect.height;
+            const fc = (event.clientX - rect.left) / rect.width;
+            if (fr < 0 || fr > 1 || fc < 0 || fc > 1) { return; }
+            gesture.wheel = { fr: fr, fc: fc, f: 1, box: viewBoxL0() };
+            viewerImg.style.transformOrigin = (fc * 100) + '% ' +
+                (fr * 100) + '%';
+            pinsBox.style.display = 'none';
+        }
+        const g = gesture.wheel;
+        g.f *= event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
+        viewerImg.style.transform = 'scale(' + g.f + ')';
+        clearTimeout(gesture.timer);
+        gesture.timer = setTimeout(() => {
+            gesture.wheel = null;
+            const b = g.box;
+            const h = (b.r1 - b.r0) / g.f;
+            const w = (b.c1 - b.c0) / g.f;
+            const pr = b.r0 + g.fr * (b.r1 - b.r0);
+            const pc = b.c0 + g.fc * (b.c1 - b.c0);
+            showWindow({ r0: pr - g.fr * h, r1: pr - g.fr * h + h,
+                c0: pc - g.fc * w, c1: pc - g.fc * w + w });
+        }, ZOOM_IDLE_MS);
+    }, { passive: false });
+
+    viewerImg.addEventListener('mousedown', function (event) {
+        if (event.button !== 0 || !state.zoomed) { return; }
+        event.preventDefault();
+        gesture.drag = { x: event.clientX, y: event.clientY, moved: false,
+            rect: viewerImg.getBoundingClientRect(), box: viewBoxL0() };
+    });
+    window.addEventListener('mousemove', function (event) {
+        const d = gesture.drag;
+        if (!d) { return; }
+        const dx = event.clientX - d.x;
+        const dy = event.clientY - d.y;
+        if (!d.moved && Math.hypot(dx, dy) < DRAG_PX) { return; }
+        d.moved = true;
+        viewerImg.style.cursor = 'grabbing';
+        pinsBox.style.display = 'none';
+        viewerImg.style.transformOrigin = '50% 50%';
+        viewerImg.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+    });
+    window.addEventListener('mouseup', function (event) {
+        const d = gesture.drag;
+        gesture.drag = null;
+        if (!d || !d.moved) { return; }
+        gesture.dragged = true;   // the click that follows is not a pick
+        viewerImg.style.cursor = '';
+        const b = d.box;
+        const sr = (event.clientY - d.y) / d.rect.height * (b.r1 - b.r0);
+        const sc = (event.clientX - d.x) / d.rect.width * (b.c1 - b.c0);
+        showWindow({ r0: b.r0 - sr, r1: b.r1 - sr, c0: b.c0 - sc,
+            c1: b.c1 - sc });
+    });
+
     viewerImg.addEventListener('click', function (event) {
+        if (gesture.dragged) { gesture.dragged = false; return; }
         if (!state.shape0) { return; }
         const spec = PLANES[state.plane];
         const rect = viewerImg.getBoundingClientRect();
@@ -2912,14 +3056,12 @@ document.addEventListener('DOMContentLoaded', function () {
 
     document.querySelectorAll('[data-zoom]').forEach((node) => {
         node.addEventListener('click', function () {
-            setZoomToggle(this.dataset.zoom);
-            if (this.dataset.zoom === 'full') {
-                setCrop(null);
+            const full = this.dataset.zoom === 'full';
+            refreshView();   // back to the overview level, no crop
+            if (full) {
                 state.autoFitDone = true;   // do not re-crop behind them
-            } else {
-                state.autoFitDone = false;
-                setCrop(null);              // reload, then auto-fit again
             }
+            setZoomToggle(this.dataset.zoom);
         });
     });
 
@@ -3017,7 +3159,7 @@ document.addEventListener('DOMContentLoaded', function () {
             contrastSlider.noUiSlider.set(OVERLAY_CONTRAST);
         } else {
             contrastSlider.noUiSlider.set(state.singleContrast || [0.5, 99.5]);
-            viewerHint.textContent = 'Click to place a block';
+            viewerHint.textContent = 'Scroll = zoom · drag = move · click = pick a region';
         }
         showSlice();
     });
