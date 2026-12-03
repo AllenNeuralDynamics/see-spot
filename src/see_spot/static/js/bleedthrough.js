@@ -35,6 +35,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const sliceVal = el('bt-slice-val');
     const sliceAxis = el('bt-slice-axis');
     const viewChannel = el('bt-view-channel');
+    const overlayToggle = el('bt-overlay');
+    const overlayChs = el('bt-overlay-chs');
     const contrastSlider = el('bt-contrast-slider');
     const contrastVal = el('bt-contrast-val');
     const contrastReset = el('bt-contrast-reset');
@@ -97,6 +99,17 @@ document.addEventListener('DOMContentLoaded', function () {
     // by read time.
     const DEFAULT_SLAB_DEPTH = 48;
     const MAX_SLABS = 6;
+    const OVERLAY_CONTRAST = [50, 99.5];   // per channel: median -> black
+    // Overlay colours by how many channels are ticked, not the dye colours:
+    // neighbouring dyes (the leak pairs) have near colours there (561 blue,
+    // 594 cyan). Two channels: green + magenta, overlap = white.
+    const OVERLAY_COLOURS = {
+        1: ['#FFFFFF'],
+        2: ['#00FF00', '#FF00FF'],
+        3: ['#FF0000', '#00FF00', '#0000FF'],
+        4: ['#FF0000', '#00FF00', '#0080FF', '#FF00FF'],
+        5: ['#FF0000', '#00FF00', '#0080FF', '#FF00FF', '#FFFF00'],
+    };
     const PREFETCH_EDGE = 8;
     const HIST_BINS = 1024;
     // Fraction of the projection's range above the floor that counts as
@@ -166,6 +179,8 @@ document.addEventListener('DOMContentLoaded', function () {
         result: null,
         hiddenRegions: new Set(),
         slabs: new Map(),      // key -> {data, n, rows, cols, start, hist}
+        overlay: false,        // several channels at once, each in its colour
+        overlayOff: new Set(), // channels unticked in the overlay
         pending: new Map(),    // in-flight slab requests
         slabDepth: DEFAULT_SLAB_DEPTH,
         loadToken: 0,
@@ -864,7 +879,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 state.slabs.set(key, rec);
                 // Bound memory: a slab is a few MB and a session can
                 // wander a long way through a volume.
-                if (state.slabs.size > MAX_SLABS) {
+                if (state.slabs.size > MAX_SLABS * overlayChannels().length) {
                     state.slabs.delete(state.slabs.keys().next().value);
                 }
                 state.pending.delete(key);
@@ -935,19 +950,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const span = Math.max(high - low, 1);
         const len = rec.rows * rec.cols;
         const base = index * len;
-        const ctx = viewerImg.getContext('2d');
-        if (viewerImg.width !== rec.cols || viewerImg.height !== rec.rows) {
-            viewerImg.width = rec.cols;
-            viewerImg.height = rec.rows;
-            state.frame = null;
-        }
-        // Reuse the pixel buffer across repaints; scrubbing allocates a
-        // quarter-megabyte per frame otherwise.
-        if (!state.frame) {
-            state.frame = ctx.createImageData(rec.cols, rec.rows);
-            state.frame.data.fill(255);   // alpha, written once
-        }
-        const out = state.frame.data;
+        const out = frameFor(rec);
 
         // A value -> byte table beats per-pixel arithmetic only when
         // there are more pixels than table entries. Building a 65k
@@ -982,7 +985,36 @@ document.addEventListener('DOMContentLoaded', function () {
                 out[o + 2] = g;
             }
         }
-        ctx.putImageData(state.frame, 0, 0);
+        showFrame(rec);
+    }
+
+    /**
+     * The canvas pixel buffer for a plane of this size (reused).
+     * @param {object} rec Slab record (rows, cols).
+     * @returns {Uint8ClampedArray} RGBA bytes; alpha already 255.
+     */
+    function frameFor(rec) {
+        const ctx = viewerImg.getContext('2d');
+        if (viewerImg.width !== rec.cols || viewerImg.height !== rec.rows) {
+            viewerImg.width = rec.cols;
+            viewerImg.height = rec.rows;
+            state.frame = null;
+        }
+        // Reuse the pixel buffer across repaints; scrubbing allocates a
+        // quarter-megabyte per frame otherwise.
+        if (!state.frame) {
+            state.frame = ctx.createImageData(rec.cols, rec.rows);
+            state.frame.data.fill(255);   // alpha, written once
+        }
+        return state.frame.data;
+    }
+
+    /**
+     * Put the frame on the canvas, update the size readout and the pins.
+     * @param {object} rec Slab record that was painted.
+     */
+    function showFrame(rec) {
+        viewerImg.getContext('2d').putImageData(state.frame, 0, 0);
         viewerImg.style.display = 'block';
         const shape = state.levels[state.viewLevel].shape_zyx;
         const spec = PLANES[state.plane];
@@ -990,6 +1022,135 @@ document.addEventListener('DOMContentLoaded', function () {
             '  (L' + state.viewLevel + ' /' + rec.step + ' of ' +
             shape[spec.col] + 'x' + shape[spec.row] + ')';
         drawPins();
+    }
+
+    /**
+     * Channels drawn now: the ticked ones in overlay mode, else one.
+     * @returns {object[]} Channel records.
+     */
+    function overlayChannels() {
+        if (!state.overlay) { return [null]; }
+        return state.channels.filter((c) => !state.overlayOff.has(c.name));
+    }
+
+    /**
+     * '#RRGGBB' -> [r, g, b].
+     * @param {string} hex CSS colour.
+     * @returns {number[]} Three bytes.
+     */
+    function hexRgb(hex) {
+        const n = parseInt(String(hex).replace('#', '').slice(0, 6), 16);
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+
+    /**
+     * Paint several channels of one plane, added in their dye colours.
+     *
+     * Each channel keeps its own contrast window (the same percentiles
+     * of its own histogram), so a dim dye is as visible as a bright one.
+     * @param {object[]} recs Slab records, one per channel (same grid).
+     * @param {object[]} chs Channel records, same order.
+     * @param {number} index Plane index inside the slabs.
+     */
+    function paintOverlay(recs, chs, index) {
+        const rec0 = recs[0];
+        const len = rec0.rows * rec0.cols;
+        const out = frameFor(rec0);
+        if (!state.acc || state.acc.length !== len * 3) {
+            state.acc = new Float32Array(len * 3);
+        }
+        const acc = state.acc.fill(0);
+        recs.forEach((rec, k) => {
+            const [low, high] = planeBounds(rec, index);
+            const gain = 1 / Math.max(high - low, 1);
+            const [r, g, b] = hexRgb(overlayColour(chs, k));
+            const base = index * len;
+            for (let i = 0; i < len; i++) {
+                let t = (rec.data[base + i] - low) * gain;
+                if (t <= 0) { continue; }
+                t = t > 1 ? 1 : t;
+                const a = i * 3;
+                acc[a] += t * r;
+                acc[a + 1] += t * g;
+                acc[a + 2] += t * b;
+            }
+        });
+        for (let i = 0; i < len; i++) {   // the byte array clamps at 255
+            const o = i << 2;
+            const a = i * 3;
+            out[o] = acc[a];
+            out[o + 1] = acc[a + 1];
+            out[o + 2] = acc[a + 2];
+        }
+        showFrame(rec0);
+    }
+
+    /**
+     * Overlay mode of showSlice: fetch the slab of every ticked channel.
+     * @param {object[]} chs Channel records to draw.
+     */
+    function showOverlay(chs) {
+        const spec = PLANES[state.plane];
+        const pos = Math.floor(
+            state.slice / levelRatio(state.viewLevel)[spec.fixed]
+        );
+        const start = slabStart(pos);
+        const draw = (recs) => paintOverlay(recs, chs, Math.min(
+            pos - start, ...recs.map((r) => r.n - 1)));
+        const cached = chs.map((c) => state.slabs.get(slabKey(c, start)));
+        if (cached.every(Boolean)) {
+            draw(cached);
+            chs.forEach((c) => prefetchNeighbour(c, pos, start));
+            return;
+        }
+        viewerBusy.style.display = 'block';
+        viewerHint.textContent = 'Loading ' + chs.length + ' channels…';
+        const token = ++state.loadToken;
+        Promise.all(chs.map((c) => fetchSlab(c, start)))
+            .then((loaded) => {
+                if (token !== state.loadToken) { return; }
+                draw(loaded);
+                viewerHint.textContent = 'Click to place a block · ' +
+                    'overlay of ' + chs.length + ' channels';
+                chs.forEach((c) => prefetchNeighbour(c, pos, start));
+            })
+            .catch(() => {
+                if (token === state.loadToken) {
+                    viewerHint.textContent = 'Could not load planes';
+                }
+            })
+            .finally(() => {
+                if (token === state.loadToken) {
+                    viewerBusy.style.display = 'none';
+                }
+            });
+    }
+
+    /**
+     * Colour of the k-th drawn channel (palette by the number drawn).
+     * @param {object[]} chs Drawn channel records.
+     * @param {number} k Index in chs.
+     * @returns {string} CSS colour.
+     */
+    function overlayColour(chs, k) {
+        const pal = OVERLAY_COLOURS[chs.length] || OVERLAY_COLOURS[5];
+        return pal[k % pal.length];
+    }
+
+    /** Build the overlay channel ticks; a ticked label shows its colour. */
+    function renderOverlayChannels() {
+        const drawn = state.channels.filter(
+            (c) => !state.overlayOff.has(c.name));
+        overlayChs.innerHTML = state.channels.map((c) => {
+            const k = drawn.indexOf(c);
+            const colour = k < 0 ? '#999' : overlayColour(drawn, k);
+            return '<label style="display:flex;align-items:center;gap:3px;' +
+                'cursor:pointer;"><input type="checkbox" data-ch="' +
+                c.name + '"' + (k < 0 ? '' : ' checked') + '>' +
+                '<span style="background:#111;color:' + colour +
+                ';font-weight:600;padding:0 3px;border-radius:3px;">' +
+                c.name + '</span></label>';
+        }).join('');
     }
 
     /**
@@ -1005,6 +1166,10 @@ document.addEventListener('DOMContentLoaded', function () {
         // is still 0. A slab at full resolution spans thousands of
         // chunks and never returns, so never paint before it is set.
         if (!state.viewReady) { return; }
+        if (state.overlay) {
+            const chs = overlayChannels();
+            if (chs.length) { showOverlay(chs); return; }
+        }
         const ch = state.channels.find(
             (c) => c.name === viewChannel.value) || state.channels[0];
         const spec = PLANES[state.plane];
@@ -1335,6 +1500,7 @@ document.addEventListener('DOMContentLoaded', function () {
         applyLevel();
         viewChannel.innerHTML = data.channels
             .map((c) => '<option>' + c.name + '</option>').join('');
+        renderOverlayChannels();
         if (keepView && data.channels.some((c) => c.name === keepView)) {
             viewChannel.value = keepView;
         } else if (data.channels.length > 1) {
@@ -2799,6 +2965,33 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     viewChannel.addEventListener('change', refreshView);
+    overlayToggle.addEventListener('change', function () {
+        state.overlay = this.checked;
+        viewChannel.disabled = this.checked;
+        overlayChs.style.display = this.checked ? 'inline-flex' : 'none';
+        // Added channels: each background must start at black, or five
+        // mid-grey backgrounds sum to a haze. The single view gets its
+        // own window back.
+        if (this.checked) {
+            state.singleContrast = state.contrast.slice();
+            contrastSlider.noUiSlider.set(OVERLAY_CONTRAST);
+        } else {
+            contrastSlider.noUiSlider.set(state.singleContrast || [0.5, 99.5]);
+            viewerHint.textContent = 'Click to place a block';
+        }
+        showSlice();
+    });
+    overlayChs.addEventListener('change', function (ev) {
+        const ch = ev.target.getAttribute('data-ch');
+        if (!ch) { return; }
+        if (ev.target.checked) {
+            state.overlayOff.delete(ch);
+        } else {
+            state.overlayOff.add(ch);
+        }
+        renderOverlayChannels();
+        showSlice();
+    });
     clearRegionsBtn.addEventListener('click', function () {
         state.regions = [];
         clearResults();
