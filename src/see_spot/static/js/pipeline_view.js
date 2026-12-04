@@ -58,6 +58,51 @@
     }
 
     /**
+     * Unit dye rays over all channels, in block-std units (std_nearest).
+     * The ray of dye s = column s of the unit-diagonal mixing matrix
+     * (A[s,s] = 1, A[d,s] = alpha[s->d], null -> 0), each channel divided
+     * by its std, then scaled to length 1.
+     * @param {object} alpha {"s->d": number|null}, as drawn.
+     * @param {string[]} names Channel labels.
+     * @param {number[]} std Block std per channel (names order).
+     * @returns {number[][]} rays[s][c].
+     */
+    function dyeRays(alpha, names, std) {
+        return names.map((s) => {
+            const v = names.map((d, c) => {
+                const a = s === d ? 1 : alpha[s + '->' + d];
+                const av = (a !== null && isFinite(a)) ? a : 0;
+                return av / (std[c] || 1);
+            });
+            const n = Math.hypot.apply(null, v) || 1;
+            return v.map((x) => x / n);
+        });
+    }
+
+    /**
+     * Dye whose ray is nearest to a point over ALL channels (the
+     * all-channel rule, prototype std_nearest): perpendicular distance to
+     * each ray, or the distance to the origin for a point behind a ray.
+     * Every point gets a dye (no grey, no unknown).
+     * @param {number[]} u Point minus block background, in std units.
+     * @param {number[][]} rays From dyeRays.
+     * @returns {number} Dye index (names order).
+     */
+    function nearestDye(u, rays) {
+        let uu = 0;
+        for (let c = 0; c < u.length; c++) { uu += u[c] * u[c]; }
+        let best = 0;
+        let bestR = Infinity;
+        for (let s = 0; s < rays.length; s++) {
+            let along = 0;
+            for (let c = 0; c < u.length; c++) { along += u[c] * rays[s][c]; }
+            const r = along > 0 ? uu - along * along : uu;
+            if (r < bestR) { bestR = r; best = s; }
+        }
+        return best;
+    }
+
+    /**
      * Pairs set to 0 by the "flagged = 0" view: the QC flag0 rule
      * (known co-location + colocalization flags, both directions,
      * minus any pair with a known leak).
@@ -199,7 +244,8 @@
     }
 
     window.seeSpotPipelineMath = {
-        yOwns, flaggedPairs, viewAlpha, panelRows, allocate, rankedRows
+        yOwns, dyeRays, nearestDye, flaggedPairs, viewAlpha, panelRows,
+        allocate, rankedRows
     };
 
     /* ---------------- page ---------------- */
@@ -229,7 +275,7 @@
             method: '',
             data: null,        // evidence points (toData), or null
             zeroFlagged: false,
-            colour: 'owner',
+            colour: 'all',     // 'all' (all-channel rule) | 'owner' (pair)
             spot: false,
             ci: true,
             pct: 0,            // percentile threshold, tenths (0-1000)
@@ -789,7 +835,32 @@
             return s.um ? Math.round(v * s.um) + ' µm' : v + ' vox';
         }
 
-        function colourGroups(D, rows, i, j, vals, a) {
+        function ownerFinder(D, alpha) {
+            // row -> dye index by the all-channel rule; rays per block
+            // (block std), computed once per grid render.
+            const names = D.names;
+            const own = new Int16Array(D.block.length).fill(-1);
+            const perBlock = new Map();
+            const u = new Array(names.length);
+            return (row) => {
+                if (own[row] >= 0) { return own[row]; }
+                const id = D.block[row];
+                if (!perBlock.has(id)) {
+                    const sd = (D.blocks.get(id) || {}).std || {};
+                    const std = names.map((c) => sd[c] || 1);
+                    perBlock.set(id, { std: std,
+                        rays: dyeRays(alpha, names, std) });
+                }
+                const b = perBlock.get(id);
+                for (let c = 0; c < names.length; c++) {
+                    u[c] = D.v[c][row] / b.std[c];
+                }
+                own[row] = nearestDye(u, b.rays);
+                return own[row];
+            };
+        }
+
+        function colourGroups(D, rows, i, j, vals, a, ownerOf) {
             // -> [{name, colour, rows}] for one panel.
             const groups = new Map();
             const add = (key, colour, r) => {
@@ -802,7 +873,10 @@
             const ys = D.names[i];
             rows.forEach((r) => {
                 const b = D.blocks.get(D.block[r]) || {};
-                if (P.colour === 'block') {
+                if (P.colour === 'all') {
+                    const dye = D.names[ownerOf(r)];
+                    add(dye, window.seeSpotColor(dye), r);
+                } else if (P.colour === 'block') {
                     add('block ' + D.block[r],
                         PALETTE[D.block[r] % PALETTE.length], r);
                 } else if (POSITION[P.colour] && P.posScale) {
@@ -864,6 +938,7 @@
             P.posScale = POSITION[P.colour]
                 ? positionScale(D, vis, P.colour) : null;
             const alpha = viewAlpha(r, P.zeroFlagged);
+            const ownerOf = ownerFinder(D, alpha);
             const flagged = flaggedPairs(r);
             const ref = ((P.result.comparison || {}).reference || {}).alpha;
             const grids = [];
@@ -907,7 +982,7 @@
                         ? rankedRows(D, vis, i, j, P.pct, P.cap)
                         : panelRows(D.bright, vis, i, j, P.cap);
                     shown += rows.length;
-                    colourGroups(D, rows, i, j, vals, a).forEach((g) => {
+                    colourGroups(D, rows, i, j, vals, a, ownerOf).forEach((g) => {
                         const flat = new Float32Array(g.rows.length * 2);
                         g.rows.forEach((row, m) => {
                             const sh = shiftOf(row);
@@ -1067,11 +1142,25 @@
                     positionText(s.hi, s) + ' (range of the points shown)' +
                     '</span>');
             } else {
-                parts.push(item('', 'points: ' + (P.colour === 'owner'
-                    ? 'colour = dye ray (the panel ray nearer to the point, ' +
-                      'axes in block std units), as the QC figures'
-                    : P.colour === 'block' ? 'colour = block (one colour ' +
-                      'per block)' : 'colour = ' + P.colour)));
+                const chips = r.channels.map((c) => '<span style="' +
+                    'white-space:nowrap;"><span style="display:inline-block;' +
+                    'width:10px;height:10px;border-radius:50%;' +
+                    'vertical-align:middle;background:' +
+                    window.seeSpotColor(c) + ';"></span> ' + c + '</span>')
+                    .join(' ');
+                parts.push(item('', 'points: ' + (P.colour === 'all'
+                    ? 'colour = the dye whose ray is nearest to the point ' +
+                      'over all channels (axes in block std units); a dye ' +
+                      'has the same colour in every panel'
+                    : P.colour === 'owner'
+                        ? 'colour = the nearer of the panel\'s two dye rays ' +
+                          '(axes in block std units), as the QC figures'
+                        : P.colour === 'block' ? 'colour = block (one colour ' +
+                          'per block)' : 'colour = ' + P.colour)));
+                if (P.colour === 'all' || P.colour === 'owner') {
+                    parts.push('<span style="margin-right:16px;">' + chips +
+                        '</span>');
+                }
             }
             el('bt-pipe-key').innerHTML = parts.join('');
         }
